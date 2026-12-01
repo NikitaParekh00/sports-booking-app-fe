@@ -610,7 +610,7 @@ function AuctionConfirmContent() {
                             <strong className="font-semibold" style={{ color: '#FFFFFF' }}>
                                 matches / runs / wickets
                             </strong>
-                            ). If stats are wrong, paste your{' '}
+                            ). 5 stars is the maximum rating and 1 star is the minimum. If stats are wrong, paste your{' '}
                             <a
                                 href="https://cricheroes.com/"
                                 target="_blank"
@@ -626,7 +626,7 @@ function AuctionConfirmContent() {
                             value={issueText}
                             onChange={(e) => setIssueText(e.target.value)}
                             rows={5}
-                            placeholder={`Example: Matches should be 14, runs 620, wickets 6 (not 0). CricHeroes: https://cricheroes.com/player/your-name-xxxxx\nMy federation should be Jain CA Federation. Age is 28.`}
+                            placeholder={`Example: Pickle rating should be 5, Padel rating should be 4, Table tennis 3, Badminton 5, Carrom 2, Chess 4. 5 stars is the maximum, 1 star is the minimum.\nMatches should be 14, runs 620, wickets 6 (not 0). CricHeroes: https://cricheroes.com/player/your-name-xxxxx\nMy federation should be Jain CA Federation. Age is 28.`}
                             className="w-full px-3 py-2 rounded-lg border-2 text-sm mb-3 resize-y"
                             style={{
                                 backgroundColor: PAGE_BG,
