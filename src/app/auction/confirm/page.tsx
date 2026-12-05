@@ -102,7 +102,7 @@ function PlayerPhoto({ name, photo }: { name: string; photo?: string | null }) {
     const photoUrl = photo ? processImageUrl(photo) : null;
     if (!photoUrl) return null;
     const isProxy = photoUrl.startsWith('/api/proxy-image');
-    const className = 'object-cover rounded-lg w-28 h-36 sm:w-32 sm:h-40 flex-shrink-0';
+    const className = 'object-cover object-top rounded-lg w-28 h-36 sm:w-32 sm:h-40 flex-shrink-0';
     if (isProxy) {
         return (
             <img

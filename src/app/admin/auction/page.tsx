@@ -100,6 +100,7 @@ export default function AuctionAdminPage() {
     Record<string, { approver_name: string | null; approver_phone: string; approved_at: string }>
   >({});
   const [playerApprovalFilter, setPlayerApprovalFilter] = useState<'all' | 'approved' | 'pending'>('all');
+  const [playerSearch, setPlayerSearch] = useState('');
 
   // Player assignment state
   const [selectedPlayersForAssignment, setSelectedPlayersForAssignment] = useState<string[]>([]);
@@ -1847,7 +1848,10 @@ export default function AuctionAdminPage() {
               <label className="block text-sm md:text-base font-medium mb-2" style={{ color: '#E5E7EB' }}>Select Session</label>
               <select
                 value={selectedSessionForPlayers}
-                onChange={(e) => setSelectedSessionForPlayers(e.target.value)}
+                onChange={(e) => {
+                  setSelectedSessionForPlayers(e.target.value);
+                  setPlayerSearch('');
+                }}
                 className="w-full md:w-80 lg:w-96 px-3 py-2 md:px-4 md:py-3 rounded-lg border text-sm md:text-base"
                 style={{ backgroundColor: '#111827', borderColor: '#1F2937', color: '#E5E7EB' }}
               >
@@ -1932,7 +1936,16 @@ export default function AuctionAdminPage() {
                   </div>
                 </div>
                 {players.length > 0 && (
-                  <div className="flex flex-wrap gap-2 mb-4">
+                  <div className="mb-4">
+                    <input
+                      type="search"
+                      value={playerSearch}
+                      onChange={(e) => setPlayerSearch(e.target.value)}
+                      placeholder="Search by name or phone number"
+                      className="w-full md:w-96 px-3 py-2 rounded-lg border text-sm mb-3"
+                      style={{ backgroundColor: '#111827', borderColor: '#1F2937', color: '#E5E7EB' }}
+                    />
+                  <div className="flex flex-wrap gap-2">
                     {(() => {
                       const approvedCount = players.filter((p) => profileApprovalsByPlayerId[p.id]).length;
                       const pendingCount = players.length - approvedCount;
@@ -1959,6 +1972,7 @@ export default function AuctionAdminPage() {
                         </>
                       );
                     })()}
+                  </div>
                   </div>
                 )}
 
@@ -2179,9 +2193,15 @@ export default function AuctionAdminPage() {
                   {players
                     .filter((player) => {
                       const approved = Boolean(profileApprovalsByPlayerId[player.id]);
-                      if (playerApprovalFilter === 'approved') return approved;
-                      if (playerApprovalFilter === 'pending') return !approved;
-                      return true;
+                      if (playerApprovalFilter === 'approved' && !approved) return false;
+                      if (playerApprovalFilter === 'pending' && approved) return false;
+                      const query = playerSearch.trim().toLowerCase();
+                      if (!query) return true;
+                      const queryDigits = query.replace(/\D/g, '');
+                      const phoneDigits = (player.phone || '').replace(/\D/g, '');
+                      const nameMatch = player.name.toLowerCase().includes(query);
+                      const phoneMatch = queryDigits.length > 0 && phoneDigits.includes(queryDigits);
+                      return nameMatch || phoneMatch;
                     })
                     .map((player) => (
                     <div
@@ -2238,6 +2258,11 @@ export default function AuctionAdminPage() {
                             {(player.age || player.skill) && <span> | </span>}
                             <span>Order: {player.player_order}</span>
                           </p>
+                          {player.phone && (
+                            <p className="text-sm md:text-base" style={{ color: '#D1D5DB' }}>
+                              Phone: {player.phone}
+                            </p>
+                          )}
                           {profileApprovalsByPlayerId[player.id] ? (
                             <p className="text-xs mt-2 font-medium" style={{ color: '#4ADE80' }}>
                               Approved
