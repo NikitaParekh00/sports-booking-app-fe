@@ -809,6 +809,7 @@ export default function AuctionAdminPage() {
         session_id: selectedSessionForPlayers,
         team_id: assignTeamId,
         player_name: player.name,
+        player_pool_id: player.id,
         player_category: player.category || 'Regular',
         bid_amount: bidAmount,
         payment_status: 'Y', // Default to paid

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { insertAuctionPlayerSale } from '@/lib/auctionPlayerInsert';
 import { phoneLast10, phoneMatchVariants } from '@/lib/phoneNormalize';
 
 const DEFAULT_MINIMUM_BID = 5000;
@@ -100,21 +101,30 @@ export async function loadRosterCategories(
 ): Promise<Array<string | null>> {
     const { data: roster } = await supabase
         .from('auction_players')
-        .select('player_name, player_category')
+        .select('player_name, player_category, player_pool_id')
         .eq('team_id', teamId);
     if (!roster?.length) return [];
 
     const { data: pool } = await supabase
         .from('auction_player_pool')
-        .select('name, category')
+        .select('id, name, category')
         .eq('session_id', sessionId);
-    const categoryByName = new Map((pool ?? []).map((row) => [row.name as string, (row.category as string | null) ?? null]));
+    const poolById = new Map((pool ?? []).map((p) => [String(p.id), p]));
 
     return roster.map((row) => {
-        const fromPool = categoryByName.get(row.player_name as string);
-        if (fromPool) return fromPool;
+        const poolId = row.player_pool_id as string | null;
+        if (poolId) {
+            const fromPool = poolById.get(String(poolId));
+            if (fromPool?.category) return String(fromPool.category);
+        }
         const stored = row.player_category as string | null;
-        return stored && stored.trim() ? stored : null;
+        if (stored && stored.trim()) return stored.trim();
+        const name = row.player_name as string;
+        const matches = (pool ?? []).filter((p) => p.name === name);
+        if (matches.length === 1 && matches[0].category) {
+            return (matches[0].category as string) ?? null;
+        }
+        return null;
     });
 }
 
@@ -159,6 +169,32 @@ export async function findTeamForOwnerPhone(
     return null;
 }
 
+export async function boughtPlayerPoolIds(
+    supabase: SupabaseClient,
+    sessionId: string
+): Promise<Set<string>> {
+    const [{ data: sold }, { data: pool }] = await Promise.all([
+        supabase.from('auction_players').select('player_name, player_pool_id').eq('session_id', sessionId),
+        supabase.from('auction_player_pool').select('id, name').eq('session_id', sessionId),
+    ]);
+
+    const poolRows = pool ?? [];
+    const ids = new Set<string>();
+    for (const row of sold ?? []) {
+        if (row.player_pool_id) {
+            ids.add(String(row.player_pool_id));
+            continue;
+        }
+        const name = row.player_name as string;
+        const matches = poolRows.filter((p) => p.name === name);
+        if (matches.length === 1) {
+            ids.add(String(matches[0].id));
+        }
+    }
+    return ids;
+}
+
+/** @deprecated use boughtPlayerPoolIds — name keys break duplicate player names */
 export async function boughtPlayerNames(
     supabase: SupabaseClient,
     sessionId: string
@@ -187,11 +223,11 @@ export async function loadOrderedPool(
 /** Index matches live auction: position in full pool list; skips sold when resolving display. */
 export function findUnsoldFromIndex(
     pool: PoolRow[],
-    bought: Set<string>,
+    boughtPoolIds: Set<string>,
     startIndex: number
 ): { player: PoolRow; index: number } | null {
     for (let i = Math.max(0, startIndex); i < pool.length; i++) {
-        if (!bought.has(pool[i].name)) return { player: pool[i], index: i };
+        if (!boughtPoolIds.has(pool[i].id)) return { player: pool[i], index: i };
     }
     return null;
 }
@@ -284,7 +320,7 @@ export async function findTimedLotTarget(
     session: TimedSessionRow,
     startIndex: number
 ): Promise<LotTarget | null> {
-    const bought = await boughtPlayerNames(supabase, sessionId);
+    const bought = await boughtPlayerPoolIds(supabase, sessionId);
 
     if (session.is_skipped_players_mode === true) {
         const { data: skipped } = await supabase
@@ -299,9 +335,9 @@ export async function findTimedLotTarget(
         const from = Math.max(0, startIndex);
         for (let i = from; i < skipped.length; i++) {
             const row = skipped[i];
-            if (bought.has(row.player_name)) continue;
+            if (bought.has(row.player_pool_id)) continue;
             const player = pool.find((p) => p.id === row.player_pool_id);
-            if (!player || bought.has(player.name)) continue;
+            if (!player || bought.has(player.id)) continue;
             const poolIndex = pool.findIndex((p) => p.id === player.id);
             if (poolIndex < 0) continue;
             return { player, poolIndex, skippedIndex: i };
@@ -523,8 +559,8 @@ export async function resolveTimedLot(
         return { ok: false, sold: false, message: 'Player not found' };
     }
 
-    const boughtBeforeClaim = await boughtPlayerNames(supabase, sessionId);
-    if (boughtBeforeClaim.has(poolPlayer.name)) {
+    const boughtBeforeClaim = await boughtPlayerPoolIds(supabase, sessionId);
+    if (boughtBeforeClaim.has(poolPlayer.id)) {
         await clearLot(supabase, sessionId);
         return { ok: true, sold: false, message: 'Player already sold' };
     }
@@ -540,8 +576,8 @@ export async function resolveTimedLot(
         if (options?.requireTimerExpired) {
             return { ok: true, sold: false, message: 'Lot not ready to close yet' };
         }
-        const boughtNow = await boughtPlayerNames(supabase, sessionId);
-        if (boughtNow.has(poolPlayer.name)) {
+        const boughtNow = await boughtPlayerPoolIds(supabase, sessionId);
+        if (boughtNow.has(poolPlayer.id)) {
             return { ok: true, sold: true, message: 'Lot already resolved', playerName: poolPlayer.name };
         }
         return { ok: true, sold: false, message: 'Lot already resolved' };
@@ -605,7 +641,7 @@ export async function resolveTimedLot(
             .from('auction_players')
             .select('id, team_id')
             .eq('session_id', sessionId)
-            .eq('player_name', poolPlayer.name)
+            .eq('player_pool_id', poolId)
             .maybeSingle();
 
         if (existingSale) {
@@ -617,10 +653,12 @@ export async function resolveTimedLot(
             };
         }
 
-        const { error: insertErr } = await supabase.from('auction_players').insert({
+        const { error: insertErr } = await insertAuctionPlayerSale(supabase, {
             session_id: sessionId,
             team_id: team.id,
             player_name: poolPlayer.name,
+            player_pool_id: poolId,
+            player_category: poolPlayer.category ?? null,
             bid_amount: winner.amount,
         });
         if (insertErr) {

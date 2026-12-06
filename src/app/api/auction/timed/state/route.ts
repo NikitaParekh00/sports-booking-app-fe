@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { isAuctionAdminPhone } from '@/lib/auctionAccess';
 import {
-    boughtPlayerNames,
+    boughtPlayerPoolIds,
     findTeamForOwnerPhone,
     findUnsoldFromIndex,
     loadOrderedPool,
@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
         }
 
         const pool = await loadOrderedPool(supabase, sessionId);
-        const bought = await boughtPlayerNames(supabase, sessionId);
+        const bought = await boughtPlayerPoolIds(supabase, sessionId);
         const current = findUnsoldFromIndex(pool, bought, Number(session.current_player_index) ?? 0);
         const settings = await loadTimedSettings(supabase, sessionId);
 
@@ -143,7 +143,7 @@ export async function POST(request: NextRequest) {
                 : null,
             myBid,
             settingsPlayersPerTeam: settings?.players_per_team ?? 11,
-            unsoldCount: pool.filter((p) => !bought.has(p.name)).length,
+            unsoldCount: pool.filter((p) => !bought.has(p.id)).length,
             currentPlayerName: current?.player.name ?? null,
         });
     } catch (e) {

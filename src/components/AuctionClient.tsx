@@ -11,6 +11,23 @@ import PlayerSportRatings from './PlayerSportRatings';
 import { AUCTION_STATS_FIELD_LABELS } from '@/lib/auctionPlayerStatsFields';
 import { isAuctionAdminPhone } from '@/lib/auctionAccess';
 import { AUCTION_HUB_PATH } from '@/lib/postLoginRedirect';
+import {
+    formatAuctionInsertError,
+    insertAuctionPlayerSale,
+} from '@/lib/auctionPlayerInsert';
+import {
+    boughtPoolIdsFromSoldRows,
+    categoryForRosterEntry,
+    displayPlayerOrder,
+    findIndexInPoolList,
+    indexInOriginalPool,
+    playerSoldInSet,
+    inferPoolIdForSales,
+    limitCategoryKey,
+    rosterPlayerFromSale,
+    rosterSlotCountByName,
+    teamWithinCategoryLimit,
+} from '@/lib/auctionPlayerPoolResolve';
 
 type AuctionSuccessMessage = {
     playerName: string;
@@ -31,6 +48,7 @@ function normalizeSoldPlayerInfo(raw: unknown): AuctionSuccessMessage | null {
 }
 
 interface Player {
+    poolId?: string;
     name: string;
     bidAmount?: number; // Optional for players in team (bought players have bid amount)
     photo?: string; // Player photo URL
@@ -380,6 +398,8 @@ interface DbPlayer {
     team_id: string;
     player_name: string;
     bid_amount: number;
+    player_pool_id?: string | null;
+    player_category?: string | null;
 }
 
 interface DbPlayerPool {
@@ -594,13 +614,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         const categoryCounts: Record<string, number> = {};
         let playersWithoutLimitedCategory = 0;
         
-        team.players.forEach(player => {
-            const playerInPool = originalPlayerPoolIndexMap.has(player.name)
-                ? originalPlayerPool[originalPlayerPoolIndexMap.get(player.name)!]
-                : undefined;
-            const category = playerInPool?.category;
-            if (category && auctionSettings.category_limits?.[category]) {
-                // Player has a category that has a limit
+        const categoryLimits = auctionSettings.category_limits || {};
+
+        team.players.forEach((rosterPlayer) => {
+            const resolved = categoryForRosterEntry(rosterPlayer, originalPlayerPool);
+            const category = limitCategoryKey(resolved, categoryLimits);
+            if (category && categoryLimits[category]) {
                 categoryCounts[category] = (categoryCounts[category] || 0) + 1;
             } else {
                 // Player doesn't have a category with a limit
@@ -610,9 +629,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         
         // If buying current player, account for it
         if (currentPlayer?.category) {
-            const currentCategory = currentPlayer.category;
-            if (auctionSettings.category_limits?.[currentCategory]) {
-                // Current player's category has a limit
+            const currentCategory = limitCategoryKey(currentPlayer.category, categoryLimits);
+            if (currentCategory && categoryLimits[currentCategory]) {
                 categoryCounts[currentCategory] = (categoryCounts[currentCategory] || 0) + 1;
             } else {
                 // Current player's category doesn't have a limit
@@ -623,8 +641,6 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             playersWithoutLimitedCategory++;
         }
         
-        // Get category limits and minimum bids from settings
-        const categoryLimits = auctionSettings.category_limits || {};
         const categoryMinimumBids = auctionSettings.category_minimum_bids || {};
         const defaultMinimumBid = auctionSettings.minimum_bid || DEFAULT_MINIMUM_BID;
         
@@ -692,17 +708,30 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
     const [successMessage, setSuccessMessage] = useState<AuctionSuccessMessage | null>(null);
     const [timedLotCountdown, setTimedLotCountdown] = useState('');
     const [skippedPlayers, setSkippedPlayers] = useState<Player[]>([]);
-    const [boughtPlayerNames, setBoughtPlayerNames] = useState<Set<string>>(new Set());
+    const [boughtPoolIds, setBoughtPoolIds] = useState<Set<string>>(new Set());
     const [isSkippedPlayersMode, setIsSkippedPlayersMode] = useState(false); // Track if we're showing only skipped players
     const [originalPlayerPool, setOriginalPlayerPool] = useState<Player[]>([]); // Store original player pool for switching back
+
+    const isPlayerSold = useCallback(
+        (player: Player) => {
+            if (player.poolId && boughtPoolIds.has(player.poolId)) return true;
+            const idx = indexInOriginalPool(player, originalPlayerPool);
+            if (idx >= 0) {
+                const id = originalPlayerPool[idx]?.poolId;
+                if (id && boughtPoolIds.has(id)) return true;
+            }
+            return false;
+        },
+        [boughtPoolIds, originalPlayerPool]
+    );
     const originalPlayerPoolRef = useRef<Player[]>([]); // Ref for originalPlayerPool to use in subscriptions
     const [pdfGeneratingTeamId, setPdfGeneratingTeamId] = useState<number | null>(null); // Track which team is generating PDF
     const [pdfGeneratingTopPlayers, setPdfGeneratingTopPlayers] = useState<boolean>(false); // Track if top players PDF is generating
     
     // Undo system state
     type UndoAction = 
-        | { type: 'buy'; playerName: string; teamId: number; bidAmount: number; previousPlayerIndex: number; previousBid: number; previousTeamId: number | null }
-        | { type: 'skip'; playerName: string; previousPlayerIndex: number; previousBid: number; previousTeamId: number | null }
+        | { type: 'buy'; playerName: string; playerPoolId?: string; teamId: number; bidAmount: number; previousPlayerIndex: number; previousBid: number; previousTeamId: number | null }
+        | { type: 'skip'; playerName: string; playerPoolId?: string; previousPlayerIndex: number; previousBid: number; previousTeamId: number | null }
         | { type: 'bid'; previousBid: number; previousTeamId: number | null };
     const [lastAction, setLastAction] = useState<UndoAction | null>(null);
 
@@ -894,7 +923,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
                 // Map database player pool to component players
                 // Safely handle missing fields (in case migration hasn't been run yet)
-                const mappedPlayers: Player[] = (playerPoolData || []).map((p: Partial<DbPlayerPool> & { name: string }) => ({
+                const mappedPlayers: Player[] = (playerPoolData || []).map((p: Partial<DbPlayerPool> & { name: string; id?: string }) => ({
+                    poolId: p.id ? String(p.id) : undefined,
                     name: p.name,
                     photo: p.photo || undefined,
                     age: p.age || undefined,
@@ -932,14 +962,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
                 if (playersError) throw playersError;
 
+                const salesWithPool = inferPoolIdForSales(playersData || [], mappedPlayers);
+
                 // Map database teams to component teams
                 const mappedTeams: Team[] = (teamsData || []).map((team: DbTeam) => {
-                    const teamPlayers = (playersData || [])
+                    const teamPlayers = salesWithPool
                         .filter((p: DbPlayer) => p.team_id === team.id)
-                        .map((p: DbPlayer) => ({
-                            name: p.player_name,
-                            bidAmount: p.bid_amount
-                        }));
+                        .map((p: DbPlayer) => rosterPlayerFromSale(p, mappedPlayers));
 
                     return {
                         id: team.team_number,
@@ -954,11 +983,18 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
                 setTeams(mappedTeams);
 
-                // Track bought player names
-                const boughtNames = new Set(
-                    (playersData || []).map((p: DbPlayer) => p.player_name)
+                const soldIds = boughtPoolIdsFromSoldRows(
+                    salesWithPool.map((p: DbPlayer) => ({
+                        player_name: p.player_name,
+                        player_pool_id: p.player_pool_id,
+                    })),
+                    (playerPoolData || []).map((p: { id: string; name: string; phone?: string | null }) => ({
+                        id: String(p.id),
+                        name: p.name,
+                        phone: p.phone,
+                    }))
                 );
-                setBoughtPlayerNames(boughtNames);
+                setBoughtPoolIds(soldIds);
 
                 // Load skipped players from the dedicated table
                 const { data: skippedPlayersData, error: skippedError } = await supabase
@@ -983,6 +1019,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         const poolPlayer = playerPoolMap.get(sp.player_pool_id);
                         if (!poolPlayer) return null;
                         return {
+                            poolId: String(poolPlayer.id),
                             name: poolPlayer.name,
                             photo: poolPlayer.photo || undefined,
                             age: poolPlayer.age || undefined,
@@ -1074,7 +1111,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         finalSession.is_complete ||
                         (initialPlayerIndex < skippedFromTable.length &&
                             mappedPlayers[initialPlayerIndex] &&
-                            skippedFromTable.some(sp => sp.name === mappedPlayers[initialPlayerIndex].name))
+                            findIndexInPoolList(mappedPlayers[initialPlayerIndex], skippedFromTable) >= 0)
                     ));
 
                 console.log('Initial load - dbSkippedMode:', dbSkippedMode, 'skippedFromTable.length:', skippedFromTable.length, 'shouldBeInSkippedMode:', shouldBeInSkippedMode);
@@ -1097,9 +1134,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         skippedIndex = skippedPlayersIndex;
                         } else {
                         // Try to find current player in skipped list
-                    const currentPlayerName = mappedPlayers[initialPlayerIndex]?.name;
-                    if (currentPlayerName) {
-                            const foundIndex = skippedFromTable.findIndex(sp => sp.name === currentPlayerName);
+                    const currentPoolPlayer = mappedPlayers[initialPlayerIndex];
+                    if (currentPoolPlayer) {
+                            const foundIndex = findIndexInPoolList(currentPoolPlayer, skippedFromTable);
                             if (foundIndex !== -1) {
                                 skippedIndex = foundIndex;
                             }
@@ -1270,21 +1307,35 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
         const { data: playersData } = await supabase
             .from('auction_players')
-            .select('team_id, player_name, bid_amount')
+            .select('team_id, player_name, bid_amount, player_pool_id, player_category')
             .eq('session_id', sessionId);
 
         if (teamsData && playersData) {
+            let pool = originalPlayerPoolRef.current;
+            if (pool.length === 0) {
+                const { data: poolRows } = await supabase
+                    .from('auction_player_pool')
+                    .select('id, name, category, phone, player_order')
+                    .eq('session_id', sessionId);
+                pool = (poolRows ?? []).map((p) => ({
+                    poolId: String(p.id),
+                    name: p.name,
+                    category: p.category ?? undefined,
+                    phone: p.phone ?? undefined,
+                    player_order: p.player_order ?? undefined,
+                }));
+            }
+
+            const salesWithPool = inferPoolIdForSales(playersData, pool);
+
             // Build a Map of team_id -> players[] in O(n) instead of O(teams × players)
-            const playersByTeamId = new Map<string, Array<{ name: string; bidAmount: number }>>();
-            for (const player of playersData) {
+            const playersByTeamId = new Map<string, Player[]>();
+            for (const player of salesWithPool) {
                 const teamId = player.team_id;
                 if (!playersByTeamId.has(teamId)) {
                     playersByTeamId.set(teamId, []);
                 }
-                playersByTeamId.get(teamId)!.push({
-                    name: player.player_name,
-                    bidAmount: Number(player.bid_amount) || 0
-                });
+                playersByTeamId.get(teamId)!.push(rosterPlayerFromSale(player, pool));
             }
 
             // Map teams using the pre-built Map (O(teams) instead of O(teams × players))
@@ -1300,11 +1351,20 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
             setTeams(mappedTeams);
 
-            // Update bought player names
-            const boughtNames = new Set(
-                playersData.map((p: DbPlayer) => p.player_name)
-            );
-            setBoughtPlayerNames(boughtNames);
+            if (pool.length > 0) {
+                const soldIds = boughtPoolIdsFromSoldRows(
+                    salesWithPool.map((p) => ({
+                        player_name: p.player_name,
+                        player_pool_id: p.player_pool_id,
+                    })),
+                    pool.map((p) => ({
+                        id: p.poolId ?? '',
+                        name: p.name,
+                        phone: p.phone,
+                    })).filter((row) => row.id)
+                );
+                setBoughtPoolIds(soldIds);
+            }
         }
     }, [sessionId, supabase]);
 
@@ -1448,9 +1508,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         lot_ends_at: json.session?.lot_ends_at ?? null,
                     });
                     const lotActive = Boolean(json.lotStaged || json.lotOpen);
-                    if (lotActive && json.lotPlayer && typeof json.lotPlayer.name === 'string') {
-                        const lotName = json.lotPlayer.name as string;
-                        const listIdx = playersRef.current.findIndex((p) => p.name === lotName);
+                    if (lotActive && json.lotPlayer && json.lotPlayer.id) {
+                        const lotId = String(json.lotPlayer.id);
+                        const listIdx = playersRef.current.findIndex((p) => p.poolId === lotId);
                         if (listIdx >= 0) {
                             setCurrentPlayerIndex((prev) => {
                                 if (prev !== listIdx) {
@@ -1595,6 +1655,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         const skippedFromTable: Player[] = skippedPlayersData.map((sp: any) => {
                                             const poolPlayer = sp.auction_player_pool;
                                             return {
+                                                poolId: poolPlayer.id ? String(poolPlayer.id) : undefined,
                                                 name: poolPlayer.name,
                                                 photo: poolPlayer.photo || undefined,
                                                 age: poolPlayer.age || undefined,
@@ -1654,8 +1715,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                     }
                                     
                                     if (playerPoolData) {
-                                        const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string }) => ({
-                                            name: p.name,
+                                        const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string; id?: string }) => ({
+                        poolId: p.id ? String(p.id) : undefined,
+                        name: p.name,
                                             photo: p.photo || undefined,
                                             age: p.age || undefined,
                                             played_s1: p.played_s1 || undefined,
@@ -1794,12 +1856,16 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             // Query fresh data to ensure we have the latest skipped players (same as unbidded mode)
                             const { data: skippedPlayersData } = await supabase
                                 .from('auction_skipped_players')
-                                .select('player_name')
+                                .select('player_pool_id')
                                 .eq('session_id', sessionId);
                             
                             if (skippedPlayersData) {
-                                const skippedNames = new Set(skippedPlayersData.map((sp: any) => sp.player_name));
-                                const updatedSkippedList = originalPlayerPoolRef.current.filter(player => skippedNames.has(player.name));
+                                const skippedPoolIds = new Set(
+                                    skippedPlayersData.map((sp: { player_pool_id: string }) => String(sp.player_pool_id))
+                                );
+                                const updatedSkippedList = originalPlayerPoolRef.current.filter(
+                                    (player) => player.poolId && skippedPoolIds.has(player.poolId)
+                                );
                                 setPlayers(updatedSkippedList);
                                 setSkippedPlayers(updatedSkippedList);
                                 playersRef.current = updatedSkippedList;
@@ -1838,14 +1904,27 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                 // Query fresh data to ensure we have the latest bought players
                                 const { data: playersData } = await supabase
                                     .from('auction_players')
-                                    .select('player_name')
+                                    .select('player_name, player_pool_id')
                                     .eq('session_id', sessionId);
                                 
                                 if (playersData) {
-                                    const boughtNames = new Set(playersData.map((p: any) => p.player_name));
-                                    const updatedUnbiddedList = originalPlayerPoolRef.current.filter(player => !boughtNames.has(player.name));
+                                    const pool = originalPlayerPoolRef.current;
+                                    const soldIds = boughtPoolIdsFromSoldRows(
+                                        playersData,
+                                        pool
+                                            .map((p) => ({
+                                                id: p.poolId ?? '',
+                                                name: p.name,
+                                                phone: p.phone,
+                                            }))
+                                            .filter((row) => row.id)
+                                    );
+                                    const updatedUnbiddedList = pool.filter(
+                                        (player) => !playerSoldInSet(player, soldIds, pool)
+                                    );
                                     setPlayers(updatedUnbiddedList);
                                     playersRef.current = updatedUnbiddedList;
+                                    setBoughtPoolIds(soldIds);
                                 }
                             }
                         }
@@ -1874,7 +1953,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                     });
                                     
                                     if (playerAtOriginalIndex) {
-                                        const foundInCurrentList = playersRef.current.findIndex(p => p.name === playerAtOriginalIndex.name);
+                                        const foundInCurrentList = findIndexInPoolList(
+                                            playerAtOriginalIndex,
+                                            playersRef.current
+                                        );
                                         if (foundInCurrentList !== -1) {
                                             clampedIndex = foundInCurrentList;
                                             console.log('[REALTIME SUBSCRIPTION] Found player in unbidded list:', {
@@ -1891,7 +1973,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                             // Try next players first
                                             for (let i = sessionNewIndex + 1; i < originalPlayerPool.length; i++) {
                                                 const nextPlayer = originalPlayerPool[i];
-                                                const found = playersRef.current.findIndex(p => p.name === nextPlayer.name);
+                                                const found = findIndexInPoolList(nextPlayer, playersRef.current);
                                                 if (found !== -1) {
                                                     clampedIndex = found;
                                                     console.log('[REALTIME SUBSCRIPTION] Found next player:', {
@@ -1906,7 +1988,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                             if (clampedIndex === sessionNewIndex) {
                                                 for (let i = sessionNewIndex - 1; i >= 0; i--) {
                                                     const prevPlayer = originalPlayerPoolRef.current[i];
-                                                    const found = playersRef.current.findIndex(p => p.name === prevPlayer.name);
+                                                    const found = findIndexInPoolList(
+                                                        prevPlayer,
+                                                        playersRef.current
+                                                    );
                                                     if (found !== -1) {
                                                         clampedIndex = found;
                                                         console.log('[REALTIME SUBSCRIPTION] Found previous player:', {
@@ -2035,17 +2120,30 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 if (!isSkippedPlayersModeRef.current && originalPlayerPoolRef.current.length > 0) {
                     const { data: playersData } = await supabase
                         .from('auction_players')
-                        .select('player_name')
+                        .select('player_name, player_pool_id')
                         .eq('session_id', sessionId);
                     
                     if (playersData) {
-                        const boughtNames = new Set(playersData.map((p: any) => p.player_name));
-                        const isUnbiddedMode = playersRef.current.length < originalPlayerPoolRef.current.length;
+                        const pool = originalPlayerPoolRef.current;
+                        const soldIds = boughtPoolIdsFromSoldRows(
+                            playersData,
+                            pool
+                                .map((p) => ({
+                                    id: p.poolId ?? '',
+                                    name: p.name,
+                                    phone: p.phone,
+                                }))
+                                .filter((row) => row.id)
+                        );
+                        const isUnbiddedMode = playersRef.current.length < pool.length;
                         if (isUnbiddedMode) {
-                            const updatedUnbiddedList = originalPlayerPoolRef.current.filter(player => !boughtNames.has(player.name));
+                            const updatedUnbiddedList = pool.filter(
+                                (player) => !playerSoldInSet(player, soldIds, pool)
+                            );
                             setPlayers(updatedUnbiddedList);
                             playersRef.current = updatedUnbiddedList;
                         }
+                        setBoughtPoolIds(soldIds);
                     }
                 }
                 
@@ -2076,8 +2174,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         .order('player_order', { ascending: true });
 
                     if (playerPoolData) {
-                        const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string }) => ({
-                            name: p.name,
+                                        const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string; id?: string }) => ({
+                        poolId: p.id ? String(p.id) : undefined,
+                        name: p.name,
                             photo: p.photo || undefined,
                             age: p.age || undefined,
                             played_s1: p.played_s1 || undefined,
@@ -2131,7 +2230,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     }
 
                     // Safely handle missing fields (in case migration hasn't been run yet)
-                    const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string }) => ({
+                    const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string; id?: string }) => ({
+                        poolId: p.id ? String(p.id) : undefined,
                         name: p.name,
                         photo: p.photo || undefined,
                         age: p.age || undefined,
@@ -2176,7 +2276,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 if (originalPlayerPoolRef.current.length > 0) {
                     const { data: skippedPlayersData, error: skippedError } = await supabase
                         .from('auction_skipped_players')
-                        .select('player_name')
+                        .select('player_pool_id')
                         .eq('session_id', sessionId);
 
                     if (skippedError) {
@@ -2185,8 +2285,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     }
 
                     if (skippedPlayersData) {
-                        const skippedNames = new Set(skippedPlayersData.map((sp: any) => sp.player_name));
-                        const skippedFromTable = originalPlayerPoolRef.current.filter(player => skippedNames.has(player.name));
+                        const skippedPoolIds = new Set(
+                            skippedPlayersData.map((sp: { player_pool_id: string }) => sp.player_pool_id)
+                        );
+                        const skippedFromTable = originalPlayerPoolRef.current.filter(
+                            (player) => player.poolId && skippedPoolIds.has(player.poolId)
+                        );
 
                         // Update skipped players state (this will update the count in the button)
                         setSkippedPlayers(skippedFromTable);
@@ -2220,87 +2324,38 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
     const currentPlayer = players[currentPlayerIndex] || null;
     const remainingPlayers = players.length > 0 ? players.length - currentPlayerIndex : 0;
     
-    // Create a map of player name -> index in originalPlayerPool for O(1) lookup
-    const originalPlayerPoolIndexMap = useMemo(() => {
-        const map = new Map<string, number>();
-        originalPlayerPool.forEach((player, index) => {
-            map.set(player.name, index);
-        });
-        return map;
-    }, [originalPlayerPool]);
-    
-    // Get original player index in the originalPlayerPool (0-based array index)
+    // Get original player index in the originalPlayerPool (0-based array index) — pool id / phone, not name
     const getOriginalPoolIndex = (player: Player | null): number => {
         if (!player || originalPlayerPool.length === 0) {
             return 0;
         }
-        return originalPlayerPoolIndexMap.get(player.name) ?? 0;
+        const idx = indexInOriginalPool(player, originalPlayerPool);
+        return idx >= 0 ? idx : 0;
     };
     
     // Get original player index and total from the full player pool (for display)
     const getOriginalPlayerInfo = () => {
+        const totalInPool = originalPlayerPool.length || 0;
+
         // If in skipped players mode, show current index and total from skipped players list
         if (isSkippedPlayersMode) {
             if (!currentPlayer || players.length === 0) {
                 return { originalIndex: 0, totalPlayers: players.length || 0 };
             }
-            // In skipped mode, show index in skipped players list (1-based)
             const skippedIndex = currentPlayerIndex + 1;
             return { originalIndex: skippedIndex, totalPlayers: players.length };
         }
         
-        // Check if we're in unbidded mode (filtered list) vs all players mode
-        const isUnbiddedMode = originalPlayerPool.length > 0 && players.length < originalPlayerPool.length;
-        
-        // In all players mode (not filtered), show original pool index
-        if (!isUnbiddedMode) {
-            if (!currentPlayer || originalPlayerPool.length === 0) {
-                return { originalIndex: 0, totalPlayers: originalPlayerPool.length || 0 };
-            }
-            
-            // Find the current player in the original pool by name
-            const foundPlayer = currentPlayer && originalPlayerPoolIndexMap.has(currentPlayer.name)
-                ? originalPlayerPool[originalPlayerPoolIndexMap.get(currentPlayer.name)!]
-                : undefined;
-            
-            // If found, use player_order if available (it's already 1-based), otherwise use array index + 1
-            if (foundPlayer) {
-                const displayIndex = foundPlayer.player_order !== undefined 
-                    ? foundPlayer.player_order 
-                    : originalPlayerPool.findIndex(p => p.name === currentPlayer.name) + 1;
-                return { originalIndex: displayIndex, totalPlayers: originalPlayerPool.length };
-            }
-            
-            // Fallback: use player_order from current player if available
-            if (currentPlayer.player_order !== undefined) {
-                return { originalIndex: currentPlayer.player_order, totalPlayers: originalPlayerPool.length || 0 };
-            }
-            
-            return { originalIndex: 0, totalPlayers: originalPlayerPool.length || 0 };
+        if (!currentPlayer || totalInPool === 0) {
+            return { originalIndex: 0, totalPlayers: totalInPool };
         }
-        
-        // In unbidded mode, find the current player in the original pool to get its original position
-        if (!currentPlayer || originalPlayerPool.length === 0) {
-            return { originalIndex: 0, totalPlayers: originalPlayerPool.length || 0 };
-        }
-        
-        // Find the current player in the original pool by name
-        const foundPlayer = originalPlayerPool.find(p => p.name === currentPlayer.name);
-        
-        // If found, use player_order if available (it's already 1-based), otherwise use array index + 1
-        if (foundPlayer) {
-            const displayIndex = foundPlayer.player_order !== undefined 
-                ? foundPlayer.player_order 
-                : originalPlayerPool.findIndex(p => p.name === currentPlayer.name) + 1;
-            return { originalIndex: displayIndex, totalPlayers: originalPlayerPool.length };
-        }
-        
-        // Fallback: use player_order from current player if available
-        if (currentPlayer.player_order !== undefined) {
-            return { originalIndex: currentPlayer.player_order, totalPlayers: originalPlayerPool.length || 0 };
-        }
-        
-        return { originalIndex: 0, totalPlayers: originalPlayerPool.length || 0 };
+
+        const displayIndex = displayPlayerOrder(
+            currentPlayer,
+            originalPlayerPool,
+            currentPlayerIndex + 1
+        );
+        return { originalIndex: displayIndex, totalPlayers: totalInPool };
     };
     
     const { originalIndex, totalPlayers } = getOriginalPlayerInfo();
@@ -2314,8 +2369,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
     // Get all unbidded players (players that were never bought, regardless of whether they were skipped)
     const getAllUnbiddedPlayers = useCallback(() => {
         if (originalPlayerPool.length === 0) return [];
-        return originalPlayerPool.filter(player => !boughtPlayerNames.has(player.name));
-    }, [originalPlayerPool, boughtPlayerNames]);
+        return originalPlayerPool.filter((player) => !isPlayerSold(player));
+    }, [originalPlayerPool, isPlayerSold]);
 
     // Switch to unbidded players mode
     const handleSwitchToUnbiddedPlayers = async () => {
@@ -2354,7 +2409,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     .order('player_order', { ascending: true });
                 
                 if (playerPoolData) {
-                    const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string }) => ({
+                    const mappedPlayers: Player[] = playerPoolData.map((p: Partial<DbPlayerPool> & { name: string; id?: string }) => ({
+                        poolId: p.id ? String(p.id) : undefined,
                         name: p.name,
                         photo: p.photo || undefined,
                         age: p.age || undefined,
@@ -2382,7 +2438,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             if (savedIndex >= 0 && savedIndex < originalPlayerPool.length) {
                 const playerAtSavedIndex = originalPlayerPool[savedIndex];
                 if (playerAtSavedIndex) {
-                    const foundIndex = unbiddedList.findIndex(p => p.name === playerAtSavedIndex.name);
+                    const foundIndex = findIndexInPoolList(playerAtSavedIndex, unbiddedList);
                     if (foundIndex !== -1) {
                         actualIndex = foundIndex;
                     } else {
@@ -2390,7 +2446,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         // Try to find the next unbidded player after the saved index
                         for (let i = savedIndex; i < originalPlayerPool.length; i++) {
                             const nextPlayer = originalPlayerPool[i];
-                            const foundInUnbidded = unbiddedList.findIndex(p => p.name === nextPlayer.name);
+                            const foundInUnbidded = findIndexInPoolList(nextPlayer, unbiddedList);
                             if (foundInUnbidded !== -1) {
                                 actualIndex = foundInUnbidded;
                                 break;
@@ -2400,7 +2456,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         if (actualIndex === 0) {
                             for (let i = savedIndex - 1; i >= 0; i--) {
                                 const prevPlayer = originalPlayerPool[i];
-                                const foundInUnbidded = unbiddedList.findIndex(p => p.name === prevPlayer.name);
+                                const foundInUnbidded = findIndexInPoolList(prevPlayer, unbiddedList);
                                 if (foundInUnbidded !== -1) {
                                     actualIndex = foundInUnbidded;
                                     break;
@@ -2435,7 +2491,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             const currentPlayerInUnbidded = unbiddedList[actualIndex];
             let originalPoolIndex = savedIndex; // Default to saved index
             if (currentPlayerInUnbidded) {
-                const foundOriginalIndex = originalPlayerPool.findIndex(p => p.name === currentPlayerInUnbidded.name);
+                const foundOriginalIndex = findIndexInPoolList(currentPlayerInUnbidded, originalPlayerPool);
                 if (foundOriginalIndex !== -1) {
                     originalPoolIndex = foundOriginalIndex;
                 }
@@ -2523,6 +2579,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             const skippedList: Player[] = skippedPlayersData.map((sp: any) => {
                 const poolPlayer = sp.auction_player_pool;
                 return {
+                    poolId: poolPlayer.id ? String(poolPlayer.id) : undefined,
                     name: poolPlayer.name,
                     photo: poolPlayer.photo || undefined,
                     age: poolPlayer.age || undefined,
@@ -2609,9 +2666,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         if (playerListFilter === 'All') {
             filtered = [...originalPlayerPool];
         } else if (playerListFilter === 'Sold') {
-            filtered = originalPlayerPool.filter(player => boughtPlayerNames.has(player.name));
+            filtered = originalPlayerPool.filter((player) => isPlayerSold(player));
         } else if (playerListFilter === 'Unsold') {
-            filtered = originalPlayerPool.filter(player => !boughtPlayerNames.has(player.name));
+            filtered = originalPlayerPool.filter((player) => !isPlayerSold(player));
         }
 
         // Apply category filter
@@ -2655,7 +2712,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         }
 
         return shuffled;
-    }, [originalPlayerPool, boughtPlayerNames, playerListFilter, selectedCategoryFilter]);
+    }, [originalPlayerPool, isPlayerSold, playerListFilter, selectedCategoryFilter]);
 
     // Memoize the filtered players list to prevent reshuffling on every render
     // Only recalculates when the sheet is open and filters change
@@ -2806,21 +2863,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         const withinMaxBid = newBid <= maxBid + 0.01;
         const hasSpace = team.players.length < getPlayersPerTeam();
 
-        // Check category limits
         const currentPlayerCategory = currentPlayer?.category;
-        let withinCategoryLimit = true;
-        if (currentPlayerCategory && auctionSettings?.category_limits && auctionSettings.category_limits[currentPlayerCategory]) {
-            const categoryLimit = auctionSettings.category_limits[currentPlayerCategory];
-            // Count how many players of this category the team already has
-            // Use originalPlayerPool to get category info, not the current players array
-            // (which might be filtered to skipped players only)
-            const categoryCount = team.players.filter(p => {
-                // Need to get the category from the original player pool
-                const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
-                return playerInPool?.category === currentPlayerCategory;
-            }).length;
-            withinCategoryLimit = categoryCount < categoryLimit;
-        }
+        const withinCategoryLimit = teamWithinCategoryLimit(
+            team.players,
+            originalPlayerPool,
+            currentPlayerCategory,
+            auctionSettings?.category_limits
+        );
 
         // Show helpful error messages if validation fails
         if (!hasSpace) {
@@ -3101,30 +3150,28 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             return;
         }
 
+        if (
+            !teamWithinCategoryLimit(
+                team.players,
+                originalPlayerPool,
+                currentPlayer?.category,
+                auctionSettings?.category_limits
+            )
+        ) {
+            const cat = currentPlayer?.category ?? 'category';
+            const limits = auctionSettings?.category_limits ?? {};
+            const limitKey = limitCategoryKey(cat, limits);
+            const categoryLimit = limitKey ? limits[limitKey] : undefined;
+            alert(
+                `Team ${team.name} has reached the limit of ${categoryLimit} player(s) in category ${cat}.`
+            );
+            return;
+        }
+
         try {
-            // Check if player has already been bought by any team
-            const { data: existingPlayer, error: checkError } = await supabase
-                .from('auction_players')
-                .select('id, team_id')
-                .eq('session_id', sessionId)
-                .eq('player_name', currentPlayer.name)
-                .maybeSingle();
-
-            if (checkError) {
-                console.error('Error checking for existing player:', checkError);
-                throw checkError;
-            }
-
-            if (existingPlayer) {
-                // Find which team has this player
-                const { data: existingTeam } = await supabase
-                    .from('auction_teams')
-                    .select('name, team_number')
-                    .eq('id', existingPlayer.team_id)
-                    .single();
-
-                const teamName = existingTeam?.name || `Team ${existingTeam?.team_number || 'Unknown'}`;
-                alert(`${currentPlayer.name} has already been bought by ${teamName}!`);
+            // Sold state is keyed by pool row id (duplicate names share a name, not an identity)
+            if (isPlayerSold(currentPlayer)) {
+                alert(`${currentPlayer.name} has already been bought in this auction.`);
                 return;
             }
 
@@ -3138,39 +3185,59 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
             if (!dbTeam) throw new Error('Team not found');
 
-            // Insert player into database
-            const { error: insertError } = await supabase.from('auction_players').insert({
+            const { error: insertError } = await insertAuctionPlayerSale(supabase, {
                 session_id: sessionId,
                 team_id: dbTeam.id,
                 player_name: currentPlayer.name,
-                bid_amount: currentBid
+                player_pool_id: currentPlayer.poolId ?? null,
+                player_category: currentPlayer.category ?? null,
+                bid_amount: currentBid,
             });
 
             if (insertError) {
                 console.error('Error inserting player:', insertError);
-                throw insertError;
+                alert(`Could not save player: ${formatAuctionInsertError(insertError)}`);
+                return;
             }
 
-            // Immediately update boughtPlayerNames to prevent player from appearing in skipped list
-            setBoughtPlayerNames(prev => new Set([...prev, currentPlayer.name]));
+            const soldRosterPlayer = rosterPlayerFromSale(
+                {
+                    player_name: currentPlayer.name,
+                    bid_amount: currentBid,
+                    player_pool_id: currentPlayer.poolId ?? null,
+                    player_category: currentPlayer.category ?? null,
+                },
+                originalPlayerPool
+            );
+            setTeams((prev) =>
+                prev.map((t) =>
+                    t.id === selectedTeamId
+                        ? {
+                              ...t,
+                              budget: Number(t.budget) - Number(currentBid),
+                              players: [...t.players, soldRosterPlayer],
+                          }
+                        : t
+                )
+            );
 
-            // Remove from skipped_players table if player was previously skipped
-            const { data: playerPoolData } = await supabase
-                .from('auction_player_pool')
-                .select('id')
-                .eq('session_id', sessionId)
-                .eq('name', currentPlayer.name)
-                .single();
+            // Immediately mark this pool row sold so skipped/unbidded lists stay accurate
+            if (currentPlayer.poolId) {
+                setBoughtPoolIds((prev) => new Set([...prev, currentPlayer.poolId!]));
+            }
 
-            if (playerPoolData) {
+            // Remove from skipped_players table if player was previously skipped (by pool row id)
+            const poolRowId = currentPlayer.poolId;
+            if (poolRowId) {
                 await supabase
                     .from('auction_skipped_players')
                     .delete()
                     .eq('session_id', sessionId)
-                    .eq('player_pool_id', playerPoolData.id);
+                    .eq('player_pool_id', poolRowId);
 
-                // Update local skipped players state
-                setSkippedPlayers(prev => prev.filter(p => p.name !== currentPlayer.name));
+                setSkippedPlayers((prev) =>
+                    prev.filter((p) => findIndexInPoolList(currentPlayer, [p]) === -1)
+                );
             }
 
             // Update team budget
@@ -3202,6 +3269,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             setLastAction({
                 type: 'buy',
                 playerName: currentPlayer.name,
+                playerPoolId: currentPlayer.poolId,
                 teamId: selectedTeamId,
                 bidAmount: currentBid,
                 previousPlayerIndex,
@@ -3239,6 +3307,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             const poolPlayer = poolMap.get(sp.player_pool_id);
                             if (!poolPlayer) return null;
                             return {
+                                poolId: String(sp.player_pool_id),
                                 name: poolPlayer.name,
                                 photo: poolPlayer.photo || undefined,
                                 age: poolPlayer.age || undefined,
@@ -3265,7 +3334,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     // Search for the next player in original pool order that's still in the skipped list
                     for (let i = currentPlayerOriginalIndex + 1; i < originalPlayerPool.length; i++) {
                         const candidatePlayer = originalPlayerPool[i];
-                        const foundIndex = updatedSkippedList.findIndex(sp => sp.name === candidatePlayer.name);
+                        const foundIndex = findIndexInPoolList(candidatePlayer, updatedSkippedList);
                         if (foundIndex !== -1) {
                             foundNextIndex = foundIndex;
                             break;
@@ -3275,8 +3344,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     // If no next player found in original order, use the first available player
                     // (this handles edge cases where we're at the end)
                     if (foundNextIndex === 0 && updatedSkippedList.length > 0) {
-                        const firstPlayerName = updatedSkippedList[0]?.name;
-                        const firstPlayerOriginalIndex = originalPlayerPool.findIndex(p => p.name === firstPlayerName);
+                        const firstSkipped = updatedSkippedList[0];
+                        const firstPlayerOriginalIndex = firstSkipped
+                            ? findIndexInPoolList(firstSkipped, originalPlayerPool)
+                            : -1;
                         // Only use index 0 if it's actually after the current player
                         if (firstPlayerOriginalIndex <= currentPlayerOriginalIndex && updatedSkippedList.length > 1) {
                             foundNextIndex = 1;
@@ -3308,7 +3379,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             } else {
                 // In all players mode (or unbidded mode): find next player in original pool
                 const currentPlayerOriginalIndex = getOriginalPoolIndex(currentPlayer);
-                const updatedBoughtNames = new Set([...boughtPlayerNames, currentPlayer.name]);
+                const updatedSoldIds = new Set(boughtPoolIds);
+                if (currentPlayer.poolId) {
+                    updatedSoldIds.add(currentPlayer.poolId);
+                }
                 
                 // Check if we're in unbidded mode - if so, update the players list immediately
                 // to prevent race condition with real-time subscription
@@ -3316,7 +3390,9 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 if (isUnbiddedMode) {
                     // Update players list immediately to exclude the just-bought player
                     // This ensures playersRef.current is correct when real-time subscription fires
-                    const updatedUnbiddedList = originalPlayerPool.filter(player => !updatedBoughtNames.has(player.name));
+                    const updatedUnbiddedList = originalPlayerPool.filter(
+                        (player) => !playerSoldInSet(player, updatedSoldIds, originalPlayerPool)
+                    );
                     setPlayers(updatedUnbiddedList);
                     playersRef.current = updatedUnbiddedList;
                 }
@@ -3327,7 +3403,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 
                 for (let i = currentPlayerOriginalIndex + 1; i < originalPlayerPool.length; i++) {
                     const candidatePlayer = originalPlayerPool[i];
-                    if (!updatedBoughtNames.has(candidatePlayer.name)) {
+                    if (!playerSoldInSet(candidatePlayer, updatedSoldIds, originalPlayerPool)) {
                         foundNextPlayer = candidatePlayer;
                         foundNextOriginalIndex = i;
                         break;
@@ -3340,7 +3416,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     nextPlayerOriginalIndex = foundNextOriginalIndex;
                     // Find index in the updated list (if unbidded mode) or current list
                     const listToSearch = isUnbiddedMode ? playersRef.current : players;
-                    nextIndex = listToSearch.findIndex(p => p.name === foundNextPlayer!.name);
+                    nextIndex = findIndexInPoolList(foundNextPlayer, listToSearch);
                     if (nextIndex === -1) {
                         // Fallback: use current index (shouldn't happen, but subscription will correct it)
                         nextIndex = Math.min(currentPlayerIndex, listToSearch.length - 1);
@@ -3433,7 +3509,11 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             }, 300);
         } catch (error) {
             console.error('Error buying player:', error);
-            alert('Failed to save auction state. Please try again.');
+            const message =
+                error && typeof error === 'object' && 'message' in error
+                    ? String((error as { message: string }).message)
+                    : 'Failed to save auction state. Please try again.';
+            alert(message);
         }
     };
 
@@ -3461,53 +3541,26 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             const previousTeamId = selectedTeamId;
 
             // Check if player has already been sold (bought)
-            if (boughtPlayerNames.has(currentPlayer.name)) {
+            if (isPlayerSold(currentPlayer)) {
                 alert(`${currentPlayer.name} has already been bought and cannot be skipped.`);
                     return;
                 }
                 
-            // Double-check in database to ensure player hasn't been bought
-            const { data: existingPlayer, error: checkError } = await supabase
-                .from('auction_players')
-                .select('id, team_id')
-                .eq('session_id', sessionId)
-                .eq('player_name', currentPlayer.name)
-                .maybeSingle();
-
-            if (checkError) {
-                console.error('Error checking for existing player:', checkError);
-                throw checkError;
-            }
-
-            if (existingPlayer) {
-                // Find which team has this player
-                const { data: existingTeam } = await supabase
-                    .from('auction_teams')
-                    .select('name, team_number')
-                    .eq('id', existingPlayer.team_id)
-                    .single();
-                const teamName = existingTeam?.name || `Team ${existingTeam?.team_number || 'Unknown'}`;
-                alert(`${currentPlayer.name} has already been bought by ${teamName} and cannot be skipped.`);
+            const poolRowId = currentPlayer.poolId;
+            if (!poolRowId) {
+                alert('Cannot skip: player is missing pool id (reload the auction page).');
                 return;
             }
 
-            // Get the player pool ID for the current player
-            const { data: playerPoolData } = await supabase
-                .from('auction_player_pool')
-                .select('id, player_order')
-                .eq('session_id', sessionId)
-                .eq('name', currentPlayer.name)
-                .single();
-
-            if (playerPoolData) {
+            {
                 // Insert into skipped_players table
                 const { error: skipError } = await supabase
                     .from('auction_skipped_players')
                     .insert({
                         session_id: sessionId,
-                        player_pool_id: playerPoolData.id,
+                        player_pool_id: poolRowId,
                         player_name: currentPlayer.name,
-                        player_order: playerPoolData.player_order
+                        player_order: currentPlayer.player_order ?? null,
                     });
 
                 if (skipError) {
@@ -3582,6 +3635,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 setLastAction({
                     type: 'skip',
                     playerName: currentPlayer.name,
+                    playerPoolId: currentPlayer.poolId,
                     previousPlayerIndex,
                     previousBid,
                     previousTeamId
@@ -3610,12 +3664,16 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     .single();
 
                 if (dbTeam) {
-                    // Delete player from auction_players
-                    const { error: deleteError } = await supabase
+                    let deleteQuery = supabase
                         .from('auction_players')
                         .delete()
-                        .eq('session_id', sessionId)
-                        .eq('player_name', lastAction.playerName);
+                        .eq('session_id', sessionId);
+                    if (lastAction.playerPoolId) {
+                        deleteQuery = deleteQuery.eq('player_pool_id', lastAction.playerPoolId);
+                    } else {
+                        deleteQuery = deleteQuery.eq('player_name', lastAction.playerName);
+                    }
+                    const { error: deleteError } = await deleteQuery;
                     
                     if (deleteError) {
                         alert('Failed to undo: Could not remove player from database.');
@@ -3638,22 +3696,14 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     // Restore player index
                     if (isSkippedPlayersMode) {
                         // Re-insert player back into auction_skipped_players table
-                        const { data: playerPoolData } = await supabase
-                            .from('auction_player_pool')
-                            .select('id, player_order')
-                            .eq('session_id', sessionId)
-                            .eq('name', lastAction.playerName)
-                            .single();
-
-                        if (playerPoolData) {
-                            await supabase
-                                .from('auction_skipped_players')
-                                .insert({
-                                    session_id: sessionId,
-                                    player_pool_id: playerPoolData.id,
-                                    player_name: lastAction.playerName,
-                                    player_order: playerPoolData.player_order
-                                });
+                        if (lastAction.playerPoolId) {
+                            const poolRow = originalPlayerPool.find((p) => p.poolId === lastAction.playerPoolId);
+                            await supabase.from('auction_skipped_players').insert({
+                                session_id: sessionId,
+                                player_pool_id: lastAction.playerPoolId,
+                                player_name: lastAction.playerName,
+                                player_order: poolRow?.player_order ?? null,
+                            });
                         }
 
                         // Reload skipped players list from database
@@ -3680,6 +3730,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             const poolPlayer = poolMap.get(sp.player_pool_id);
                             if (!poolPlayer) return null;
                             return {
+                                poolId: String(sp.player_pool_id),
                                 name: poolPlayer.name,
                                 photo: poolPlayer.photo || undefined,
                                 age: poolPlayer.age || undefined,
@@ -3702,7 +3753,11 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             setSkippedPlayers(updatedSkippedList);
                             playersRef.current = updatedSkippedList;
 
-                            const undoneIndex = updatedSkippedList.findIndex(p => p.name === lastAction.playerName);
+                            const undoTarget = {
+                                name: lastAction.playerName,
+                                poolId: lastAction.playerPoolId,
+                            };
+                            const undoneIndex = findIndexInPoolList(undoTarget, updatedSkippedList);
                             if (undoneIndex !== -1) {
                                 setCurrentPlayerIndex(undoneIndex);
                         await supabase
@@ -3717,16 +3772,24 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 }
             } else {
                         // In all players or unbidded mode
-                        const updatedBoughtNames = new Set(boughtPlayerNames);
-                        updatedBoughtNames.delete(lastAction.playerName);
+                        const updatedSoldIds = new Set(boughtPoolIds);
+                        if (lastAction.playerPoolId) {
+                            updatedSoldIds.delete(lastAction.playerPoolId);
+                        }
                         
                         const isUnbiddedMode = players.length < originalPlayerPool.length;
                         if (isUnbiddedMode) {
-                            const updatedUnbiddedList = originalPlayerPool.filter(player => !updatedBoughtNames.has(player.name));
+                            const updatedUnbiddedList = originalPlayerPool.filter(
+                                (player) => !playerSoldInSet(player, updatedSoldIds, originalPlayerPool)
+                            );
                             setPlayers(updatedUnbiddedList);
                             playersRef.current = updatedUnbiddedList;
                             
-                            const undoneIndex = updatedUnbiddedList.findIndex(p => p.name === lastAction.playerName);
+                            const undoTarget = {
+                                name: lastAction.playerName,
+                                poolId: lastAction.playerPoolId,
+                            };
+                            const undoneIndex = findIndexInPoolList(undoTarget, updatedUnbiddedList);
                             if (undoneIndex !== -1) {
                                 setCurrentPlayerIndex(undoneIndex);
                                 const undonePlayer = updatedUnbiddedList[undoneIndex];
@@ -3742,7 +3805,11 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             }
                 } else {
                             // All players mode
-                            const originalIndex = originalPlayerPool.findIndex(p => p.name === lastAction.playerName);
+                            const undoTarget = {
+                                name: lastAction.playerName,
+                                poolId: lastAction.playerPoolId,
+                            };
+                            const originalIndex = findIndexInPoolList(undoTarget, originalPlayerPool);
                             if (originalIndex !== -1) {
                                 setCurrentPlayerIndex(originalIndex);
                     await supabase
@@ -3763,14 +3830,25 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 }
             } else if (lastAction.type === 'skip') {
                 // Undo skip: Remove from skipped_players table, restore player index
-                await supabase
-                    .from('auction_skipped_players')
-                    .delete()
-                    .eq('session_id', sessionId)
-                    .eq('player_name', lastAction.playerName);
+                if (lastAction.playerPoolId) {
+                    await supabase
+                        .from('auction_skipped_players')
+                        .delete()
+                        .eq('session_id', sessionId)
+                        .eq('player_pool_id', lastAction.playerPoolId);
+                } else {
+                    await supabase
+                        .from('auction_skipped_players')
+                        .delete()
+                        .eq('session_id', sessionId)
+                        .eq('player_name', lastAction.playerName);
+                }
 
-                // Remove from local skipped players
-                setSkippedPlayers(prev => prev.filter(p => p.name !== lastAction.playerName));
+                setSkippedPlayers((prev) =>
+                    lastAction.playerPoolId
+                        ? prev.filter((p) => p.poolId !== lastAction.playerPoolId)
+                        : prev.filter((p) => p.name !== lastAction.playerName)
+                );
 
                 // Restore player index and bid
                 setCurrentPlayerIndex(lastAction.previousPlayerIndex);
@@ -3831,7 +3909,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         }
     };
 
-    const handleJumpToSkippedPlayer = async (playerName: string) => {
+    const handleJumpToSkippedPlayer = async (target: Player) => {
         if (!canEdit) {
             alert('You do not have permission to edit the auction.');
             return;
@@ -3849,7 +3927,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 : getCurrentSkippedPlayers();
 
             // Find the player's index in the skipped players list
-            const playerIndex = skippedList.findIndex(p => p.name === playerName);
+            const playerIndex = findIndexInPoolList(target, skippedList);
             if (playerIndex === -1) {
                 alert('Player not found in skipped players list.');
                 return;
@@ -3953,6 +4031,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         const poolPlayer = poolMap.get(sp.player_pool_id);
                         if (!poolPlayer) return null;
                         return {
+                            poolId: String(poolPlayer.id),
                             name: poolPlayer.name,
                             photo: poolPlayer.photo || undefined,
                             age: poolPlayer.age || undefined,
@@ -5491,21 +5570,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         const withinMaxBid = newBid <= maxBid + 0.01;
                                         const hasSpace = team.players.length < getPlayersPerTeam();
 
-                                        // Check category limits
                                         const currentPlayerCategory = currentPlayer?.category;
-                                        let withinCategoryLimit = true;
-                                        if (currentPlayerCategory && auctionSettings?.category_limits && auctionSettings.category_limits[currentPlayerCategory]) {
-                                            const categoryLimit = auctionSettings.category_limits[currentPlayerCategory];
-                                            // Count how many players of this category the team already has
-                                            // Use originalPlayerPool to get category info, not the current players array
-                                            // (which might be filtered to skipped players only)
-                                            const categoryCount = team.players.filter(p => {
-                                                // Need to get the category from the original player pool
-                                                const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
-                                                return playerInPool?.category === currentPlayerCategory;
-                                            }).length;
-                                            withinCategoryLimit = categoryCount < categoryLimit;
-                                        }
+                                        const withinCategoryLimit = teamWithinCategoryLimit(
+                                            team.players,
+                                            originalPlayerPool,
+                                            currentPlayerCategory,
+                                            auctionSettings?.category_limits
+                                        );
 
                                         const isDisabled = !canAfford || !hasSpace || !withinMaxBid || maxBid < getMinimumBid() || !withinCategoryLimit;
 
@@ -5583,10 +5654,11 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
                                                     <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
                                                         {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
-                                                            const categoryCount = team.players.filter(p => {
-                                                                const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
-                                                                return playerInPool?.category === category;
-                                                            }).length;
+                                                            const categoryCount = rosterSlotCountByName(
+                                                                team.players,
+                                                                originalPlayerPool,
+                                                                category
+                                                            );
                                                             return (
                                                                 <span key={category} className="whitespace-nowrap">
                                                                     {category}: {categoryCount}/{limit}
@@ -5730,7 +5802,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         <div className="w-full md:flex-1 md:min-w-[300px] flex flex-col">
                                             {/* Header: Name and Logo */}
                                             <div className="flex items-center justify-center md:justify-between gap-1.5 md:gap-2 mb-4 md:mb-5">
-                                                <h2 className="text-4xl md:text-6xl font-bold leading-tight" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#E5E7EB' }}>{currentPlayer.name}</h2>
+                                                <div className="min-w-0">
+                                                    <h2 className="text-4xl md:text-6xl font-bold leading-tight" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#E5E7EB' }}>{currentPlayer.name}</h2>
+                                                    {currentPlayer.phone ? (
+                                                        <p className="text-lg md:text-2xl font-semibold mt-1" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#93C5FD' }}>{currentPlayer.phone}</p>
+                                                    ) : null}
+                                                </div>
                                                 <div className="flex items-center gap-2 flex-shrink-0">
                                                     <TournamentHeaderLogo url={tournamentLogo} alt={sessionName ?? 'Tournament'} />
                                                     <Image
@@ -5989,7 +6066,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         <div className="w-full md:flex-1 md:min-w-[300px] flex flex-col">
                                             {/* Header: Name and Logo */}
                                             <div className="flex items-center justify-center md:justify-between gap-1.5 md:gap-2 mb-4 md:mb-5">
-                                                <h2 className="text-4xl md:text-6xl font-bold leading-tight" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#E5E7EB' }}>{currentPlayer.name}</h2>
+                                                <div className="min-w-0">
+                                                    <h2 className="text-4xl md:text-6xl font-bold leading-tight" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#E5E7EB' }}>{currentPlayer.name}</h2>
+                                                    {currentPlayer.phone ? (
+                                                        <p className="text-lg md:text-2xl font-semibold mt-1" style={{ color: hasColorMapping ? getContrastColor(categoryColor) : '#93C5FD' }}>{currentPlayer.phone}</p>
+                                                    ) : null}
+                                                </div>
                                                 <div className="flex items-center gap-2 flex-shrink-0">
                                                     <TournamentHeaderLogo url={tournamentLogo} alt={sessionName ?? 'Tournament'} />
                                                     <Image
@@ -6506,21 +6588,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                 const withinMaxBid = newBid <= maxBid + 0.01;
                                 const hasSpace = team.players.length < getPlayersPerTeam();
 
-                                // Check category limits
                                 const currentPlayerCategory = currentPlayer?.category;
-                                let withinCategoryLimit = true;
-                                if (currentPlayerCategory && auctionSettings?.category_limits && auctionSettings.category_limits[currentPlayerCategory]) {
-                                    const categoryLimit = auctionSettings.category_limits[currentPlayerCategory];
-                                    // Count how many players of this category the team already has
-                                    // Use originalPlayerPool to get category info, not the current players array
-                                    // (which might be filtered to skipped players only)
-                                    const categoryCount = team.players.filter(p => {
-                                        // Need to get the category from the original player pool
-                                        const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
-                                        return playerInPool?.category === currentPlayerCategory;
-                                    }).length;
-                                    withinCategoryLimit = categoryCount < categoryLimit;
-                                }
+                                const withinCategoryLimit = teamWithinCategoryLimit(
+                                    team.players,
+                                    originalPlayerPool,
+                                    currentPlayerCategory,
+                                    auctionSettings?.category_limits
+                                );
 
                                 const isDisabled = !canAfford || !hasSpace || !withinMaxBid || maxBid < getMinimumBid() || !withinCategoryLimit;
 
@@ -6598,10 +6672,11 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
                                             <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
                                                 {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
-                                                    const categoryCount = team.players.filter(p => {
-                                                        const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
-                                                        return playerInPool?.category === category;
-                                                    }).length;
+                                                    const categoryCount = rosterSlotCountByName(
+                                                        team.players,
+                                                        originalPlayerPool,
+                                                        category
+                                                    );
                                                     return (
                                                         <span key={category} className="whitespace-nowrap">
                                                             {category}: {categoryCount}/{limit}
@@ -6729,7 +6804,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             })().map((player, idx) => (
                                 <div
                                     key={idx}
-                                    onClick={() => canEdit && handleJumpToSkippedPlayer(player.name)}
+                                    onClick={() => canEdit && handleJumpToSkippedPlayer(player)}
                                     className={`border rounded-lg p-4 transition-colors ${canEdit
                                         ? 'cursor-pointer'
                                         : 'cursor-default'
@@ -6886,7 +6961,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     {memoizedFilteredPlayers.length > 0 ? (
                             <div className="space-y-2 max-h-[60vh] overflow-y-auto">
                                 {memoizedFilteredPlayers.map((player, idx) => {
-                                    const isSold = boughtPlayerNames.has(player.name);
+                                    const isSold = isPlayerSold(player);
                                     // Get team info for sold players using optimized map lookup
                                     const playerTeamInfo = isSold ? playerToTeamMap.get(player.name) : null;
                                     const playerTeam = playerTeamInfo?.team || null;
