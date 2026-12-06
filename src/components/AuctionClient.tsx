@@ -180,6 +180,7 @@ function AuctionPlayerFacts({
         { label: AUCTION_STATS_FIELD_LABELS.batting_hand, value: factText(player.batting_hand) },
         { label: AUCTION_STATS_FIELD_LABELS.bowling_hand, value: factText(player.bowling_hand) },
         { label: AUCTION_STATS_FIELD_LABELS.wing, value: factText(player.wing) },
+        { label: 'Category', value: factText(player.category) },
     ];
     const tiles = [
         player.active_sport ? { label: 'Profession', value: player.active_sport } : null,
@@ -316,6 +317,8 @@ const getBidIncrementFromSettings = (currentBid: number, settings: {
     }
 };
 
+const DEFAULT_TEAM_LOGO = '/logo.jpeg';
+
 // Helper function to get team logo from database (Google Drive or direct URL)
 // All team logos are now stored in the database as logo_url
 const getTeamLogo = (customLogoUrl?: string): string => {
@@ -326,8 +329,41 @@ const getTeamLogo = (customLogoUrl?: string): string => {
     }
 
     // Fallback to default logo if no custom logo is provided
-    return '/logo.jpeg';
+    return DEFAULT_TEAM_LOGO;
 };
+
+function TeamLogo({
+    logoUrl,
+    alt,
+    size,
+    className,
+}: {
+    logoUrl?: string;
+    alt: string;
+    size: number;
+    className?: string;
+}) {
+    const resolved = getTeamLogo(logoUrl);
+    const [src, setSrc] = useState(resolved);
+
+    useEffect(() => {
+        setSrc(resolved);
+    }, [resolved]);
+
+    return (
+        <img
+            src={src}
+            alt={alt}
+            width={size}
+            height={size}
+            className={className}
+            style={{ width: size, height: size, objectFit: 'contain' }}
+            onError={() => {
+                setSrc((current) => (current === DEFAULT_TEAM_LOGO ? current : DEFAULT_TEAM_LOGO));
+            }}
+        />
+    );
+}
 
 // Database types for auction
 interface DbTeam {
@@ -462,20 +498,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
               ? 0
               : leftPanelWidth ?? defaultSplitLeftWidth;
 
-    const teamsGridFullWidth = desktopLayoutMode === 'teams';
     const useCompactTeamCards = teams.length > 16;
     const teamGridColumnCount =
         teams.length <= 10
             ? 2
-            : teamsGridFullWidth && teams.length > 24
-              ? 8
-              : teamsGridFullWidth && teams.length > 16
-                ? 6
-                : teams.length > 20
-                  ? 4
-                  : teams.length > 10
-                    ? 5
-                    : 2;
+            : teams.length > 16
+              ? 4
+              : teams.length > 10
+                ? 4
+                : 2;
     const teamGridColsClass =
         (
             {
@@ -487,29 +518,22 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 8: 'grid-cols-8',
             } as const
         )[teamGridColumnCount as 2 | 3 | 4 | 5 | 6 | 8] ?? 'grid-cols-2';
-    const teamGridRowCount = Math.max(1, Math.ceil(teams.length / teamGridColumnCount));
-    const fitTeamsGridOnePage = teamsGridFullWidth && teams.length > 16;
-    const teamGridScrollClass = fitTeamsGridOnePage ? 'overflow-hidden' : 'overflow-y-auto';
-    const teamGridContainerStyle: React.CSSProperties | undefined = fitTeamsGridOnePage
-        ? { gridTemplateRows: `repeat(${teamGridRowCount}, minmax(0, 1fr))` }
-        : undefined;
+    const teamGridScrollClass = 'overflow-y-auto';
     const teamCardPaddingClass = useCompactTeamCards
-        ? 'p-1 md:p-1.5'
+        ? 'p-1.5 md:p-2'
         : teams.length > 10
-          ? 'p-1.5 md:p-2'
+          ? 'p-2 md:p-2.5'
           : 'p-2 md:p-2.5';
-    const teamLogoSize = useCompactTeamCards ? 24 : teams.length > 10 ? 28 : 32;
+    const teamLogoSize = useCompactTeamCards ? 22 : teams.length > 10 ? 26 : 32;
     const teamNameTextClass = useCompactTeamCards
-        ? 'text-xs md:text-sm'
-        : 'text-base md:text-lg';
+        ? 'text-[11px] md:text-xs'
+        : 'text-sm md:text-base';
     const teamStatTextClass = useCompactTeamCards
-        ? 'text-xs md:text-sm'
-        : 'text-lg md:text-xl';
-    const teamCategoryTextClass = useCompactTeamCards ? 'text-[10px] md:text-xs' : 'text-xs';
-    const teamStatsStackClass = useCompactTeamCards
-        ? 'flex flex-col flex-1 justify-evenly gap-1.5 leading-snug min-h-0'
-        : 'flex flex-col gap-1';
-    const teamStatLineClass = 'font-bold';
+        ? 'text-[11px] md:text-xs'
+        : 'text-sm md:text-base';
+    const teamCategoryTextClass = useCompactTeamCards ? 'text-[10px] md:text-[11px]' : 'text-xs';
+    const teamStatsStackClass = 'flex flex-col gap-0.5';
+    const teamStatLineClass = 'font-bold whitespace-nowrap';
 
     const setDesktopLayout = (mode: DesktopLayoutMode) => {
         if (desktopLayoutMode === 'split') {
@@ -1596,11 +1620,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         isSkippedPlayersModeRef.current = true;
                                         playersRef.current = skippedFromTable;
                                         console.log('Real-time subscription: Refs updated, players count:', playersRef.current.length);
-                                        // Adjust index if needed
-                                        const newIndex = session.current_player_index < skippedFromTable.length
-                                            ? session.current_player_index
+                                        const skippedIndex = session.skipped_players_index ?? 0;
+                                        const newIndex = skippedIndex >= 0 && skippedIndex < skippedFromTable.length
+                                            ? skippedIndex
                                             : 0;
                                         setCurrentPlayerIndex(newIndex);
+                                        prevPlayerIndexRef.current = newIndex;
                                     }
                                 });
                         } else if (!shouldBeInSkippedMode && isSkippedPlayersModeRef.current) {
@@ -2192,16 +2217,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         };
     }, [sessionId, supabase, reloadTeams]);
 
-    const currentPlayer = useMemo(() => {
-        const fromList = players[currentPlayerIndex] || null;
-        if (auctionMode !== 'timed_owner' || !(timedLotSnapshot?.lotStaged || timedLotSnapshot?.lotOpen)) {
-            return fromList;
-        }
-        const lotName = (timedLotSnapshot.lotPlayer as { name?: string } | null | undefined)?.name;
-        if (!lotName) return fromList;
-        const fromPool = originalPlayerPool.find((p) => p.name === lotName);
-        return fromPool ?? fromList;
-    }, [players, currentPlayerIndex, auctionMode, timedLotSnapshot, originalPlayerPool]);
+    const currentPlayer = players[currentPlayerIndex] || null;
     const remainingPlayers = players.length > 0 ? players.length - currentPlayerIndex : 0;
     
     // Create a map of player name -> index in originalPlayerPool for O(1) lookup
@@ -4962,33 +4978,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             <div key={team.id} className="bg-white border-2 border-gray-200 rounded-xl p-6 shadow-sm">
                                 <div className="flex justify-between items-center mb-3">
                                     <h2 className="text-xl font-semibold text-gray-900">{team.name}</h2>
-                                    {(() => {
-                                        const logoUrl = getTeamLogo(team.logoUrl);
-                                        const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                        if (isProxyUrl) {
-                                            return (
-                                                <img
-                                                    key={`team-dynamics-${team.id}-${sessionName || 'default'}`}
-                                                    src={logoUrl}
-                                                    alt={`${team.name} logo`}
-                                                    width={48}
-                                                    height={48}
-                                                    className="object-contain"
-                                                />
-                                            );
-                                        }
-                                        return (
-                                            <Image
-                                                key={`team-dynamics-${team.id}-${sessionName || 'default'}`}
-                                                src={logoUrl}
-                                                alt={`${team.name} logo`}
-                                                width={48}
-                                                height={48}
-                                                unoptimized
-                                                className="object-contain"
-                                            />
-                                        );
-                                    })()}
+                                    <TeamLogo
+                                        logoUrl={team.logoUrl}
+                                        alt={`${team.name} logo`}
+                                        size={48}
+                                        className="object-contain"
+                                    />
                                 </div>
                                 {team.ownerName && (
                                     <div className="mb-2">
@@ -5468,8 +5463,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             {/* Select Team Section */}
                             <div className="flex-1 overflow-hidden min-h-0">
                                 <div
-                                    className={`grid ${teamGridColsClass} ${useCompactTeamCards ? 'gap-1' : 'gap-2 md:gap-3'} h-full min-h-0 ${teamGridScrollClass} pr-1`}
-                                    style={teamGridContainerStyle}
+                                    className={`grid ${teamGridColsClass} auto-rows-auto content-start ${useCompactTeamCards ? 'gap-1.5' : 'gap-2 md:gap-3'} h-full min-h-0 ${teamGridScrollClass} pr-1`}
                                 >
                                     {teams.map(team => {
                                         // Calculate maximum bid this team can make for current player
@@ -5561,7 +5555,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                     }
                                                 }}
                                                 disabled={finalDisabled}
-                                                className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full min-h-0 overflow-hidden ${useCompactTeamCards ? 'flex flex-col h-full' : ''} ${selectedTeamId === team.id
+                                                className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full h-auto ${selectedTeamId === team.id
                                                     ? 'shadow-md' // Active - will add custom style
                                                     : finalDisabled
                                                         ? 'opacity-50 cursor-not-allowed'
@@ -5570,35 +5564,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 style={{ backgroundColor, borderColor }}
                                             >
                                                 <div className={`flex items-start gap-1 w-full shrink-0 ${useCompactTeamCards ? 'mb-1' : 'mb-1.5'}`}>
-                                                    {(() => {
-                                                        const logoUrl = getTeamLogo(team.logoUrl);
-                                                        const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                        const logoSize = teamLogoSize;
-                                                        if (isProxyUrl) {
-                                                            return (
-                                                                <img
-                                                                    key={`team-${team.id}-${sessionName || 'default'}`}
-                                                                    src={logoUrl}
-                                                                    alt={`${team.name} logo`}
-                                                                    width={logoSize}
-                                                                    height={logoSize}
-                                                                    className="object-contain flex-shrink-0 mt-0.5"
-                                                                />
-                                                            );
-                                                        }
-                                                        return (
-                                                            <Image
-                                                                key={`team-${team.id}-${sessionName || 'default'}`}
-                                                                src={logoUrl}
-                                                                alt={`${team.name} logo`}
-                                                                width={logoSize}
-                                                                height={logoSize}
-                                                                className="object-contain flex-shrink-0 mt-0.5"
-                                                                unoptimized
-                                                            />
-                                                        );
-                                                    })()}
-                                                    <div className={`font-semibold flex-1 leading-tight break-words ${teamNameTextClass}${useCompactTeamCards ? ' line-clamp-2' : ''}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'break-word', lineHeight: '1.3' }} title={team.name}>{team.name}</div>
+                                                    <TeamLogo
+                                                        logoUrl={team.logoUrl}
+                                                        alt={`${team.name} logo`}
+                                                        size={teamLogoSize}
+                                                        className="object-contain flex-shrink-0 mt-0.5"
+                                                    />
+                                                    <div className={`font-semibold flex-1 min-w-0 leading-tight break-words ${teamNameTextClass}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: '1.25' }} title={team.name}>{team.name}</div>
                                                 </div>
                                                 <div className={teamStatsStackClass}>
                                                 <div className={`${teamStatTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
@@ -5609,19 +5581,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 </div>
                                                 {/* Display category limits below Players */}
                                                 {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
-                                                    <div className={`${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
-                                                        {Object.entries(auctionSettings.category_limits).map(([category, limit], index) => {
-                                                            // Count how many players of this category the team already has
-                                                            // Use originalPlayerPool to get category info, not the current players array
-                                                            // (which might be filtered to skipped players only)
+                                                    <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
+                                                        {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
                                                             const categoryCount = team.players.filter(p => {
                                                                 const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
                                                                 return playerInPool?.category === category;
                                                             }).length;
                                                             return (
-                                                                <span key={category}>
+                                                                <span key={category} className="whitespace-nowrap">
                                                                     {category}: {categoryCount}/{limit}
-                                                                    {index < Object.keys(auctionSettings.category_limits!).length - 1 && '  '}
                                                                 </span>
                                                             );
                                                         })}
@@ -5828,33 +5796,14 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                     const team = bidInfo.teamId ? teamMap.get(bidInfo.teamId) : undefined;
                                                     return (
                                                         <div className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ backgroundColor: '#1F2937' }}>
-                                                            {team && (() => {
-                                                                const logoUrl = getTeamLogo(team.logoUrl);
-                                                                const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                                if (isProxyUrl) {
-                                                                    return (
-                                                                        <img
-                                                                            key={`bid-team-${bidInfo.teamId}-${sessionName || 'default'}`}
-                                                                            src={logoUrl}
-                                                                            alt={`${bidInfo.teamName} logo`}
-                                                                            width={24}
-                                                                            height={24}
-                                                                            className="object-contain flex-shrink-0"
-                                                                        />
-                                                                    );
-                                                                }
-                                                                return (
-                                                                    <Image
-                                                                        key={`bid-team-${bidInfo.teamId}-${sessionName || 'default'}`}
-                                                                        src={logoUrl}
-                                                                        alt={`${bidInfo.teamName} logo`}
-                                                                        width={24}
-                                                                        height={24}
-                                                                        className="object-contain flex-shrink-0"
-                                                                        unoptimized
-                                                                    />
-                                                                );
-                                                            })()}
+                                                            {team && (
+                                                                <TeamLogo
+                                                                    logoUrl={team.logoUrl}
+                                                                    alt={`${bidInfo.teamName} logo`}
+                                                                    size={24}
+                                                                    className="object-contain flex-shrink-0"
+                                                                />
+                                                            )}
                                                             <span className="text-base md:text-lg font-semibold" style={{ color: '#E5E7EB' }}>
                                                                 Bid by: {bidInfo.teamName}
                                                             </span>
@@ -6108,33 +6057,14 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                     const team = bidInfo.teamId ? teamMap.get(bidInfo.teamId) : undefined;
                                                     return (
                                                         <div className="flex items-center gap-2 px-3 py-2 rounded-lg" style={{ backgroundColor: '#1F2937' }}>
-                                                            {team && (() => {
-                                                                const logoUrl = getTeamLogo(team.logoUrl);
-                                                                const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                                if (isProxyUrl) {
-                                                                    return (
-                                                                        <img
-                                                                            key={`bid-team-mobile-${bidInfo.teamId}-${sessionName || 'default'}`}
-                                                                            src={logoUrl}
-                                                                            alt={`${bidInfo.teamName} logo`}
-                                                                            width={24}
-                                                                            height={24}
-                                                                            className="object-contain flex-shrink-0"
-                                                                        />
-                                                                    );
-                                                                }
-                                                                return (
-                                                                    <Image
-                                                                        key={`bid-team-mobile-${bidInfo.teamId}-${sessionName || 'default'}`}
-                                                                        src={logoUrl}
-                                                                        alt={`${bidInfo.teamName} logo`}
-                                                                        width={24}
-                                                                        height={24}
-                                                                        className="object-contain flex-shrink-0"
-                                                                        unoptimized
-                                                                    />
-                                                                );
-                                                            })()}
+                                                            {team && (
+                                                                <TeamLogo
+                                                                    logoUrl={team.logoUrl}
+                                                                    alt={`${bidInfo.teamName} logo`}
+                                                                    size={24}
+                                                                    className="object-contain flex-shrink-0"
+                                                                />
+                                                            )}
                                                             <span className="text-xs md:text-sm font-semibold" style={{ color: '#E5E7EB' }}>
                                                                 Bid by: {bidInfo.teamName}
                                                             </span>
@@ -6304,7 +6234,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                     }
                                                 }}
                                                 disabled={finalDisabled}
-                                                className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full min-h-0 overflow-hidden ${useCompactTeamCards ? 'flex flex-col h-full' : ''} ${selectedTeamId === team.id
+                                                className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full h-auto ${selectedTeamId === team.id
                                                     ? 'shadow-md'
                                                     : finalDisabled
                                                         ? 'opacity-50 cursor-not-allowed'
@@ -6313,35 +6243,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 style={{ backgroundColor, borderColor }}
                                             >
                                                 <div className={`flex items-start gap-1 w-full shrink-0 ${useCompactTeamCards ? 'mb-1' : 'mb-1.5'}`}>
-                                                    {(() => {
-                                                        const logoUrl = getTeamLogo(team.logoUrl);
-                                                        const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                        const logoSize = teamLogoSize;
-                                                        if (isProxyUrl) {
-                                                            return (
-                                                                <img
-                                                                    key={`mobile-team-${team.id}`}
-                                                                    src={logoUrl}
-                                                                    alt={`${team.name} logo`}
-                                                                    width={logoSize}
-                                                                    height={logoSize}
-                                                                    className="object-contain flex-shrink-0 mt-0.5"
-                                                                />
-                                                            );
-                                                        }
-                                                        return (
-                                                            <Image
-                                                                key={`mobile-team-${team.id}`}
-                                                                src={logoUrl}
-                                                                alt={`${team.name} logo`}
-                                                                width={logoSize}
-                                                                height={logoSize}
-                                                                className="object-contain flex-shrink-0 mt-0.5"
-                                                                unoptimized
-                                                            />
-                                                        );
-                                                    })()}
-                                                    <div className={`font-semibold flex-1 leading-tight break-words ${teamNameTextClass}${useCompactTeamCards ? ' line-clamp-2' : ''}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'break-word', lineHeight: '1.3' }} title={team.name}>{team.name}</div>
+                                                    <TeamLogo
+                                                        logoUrl={team.logoUrl}
+                                                        alt={`${team.name} logo`}
+                                                        size={teamLogoSize}
+                                                        className="object-contain flex-shrink-0 mt-0.5"
+                                                    />
+                                                    <div className={`font-semibold flex-1 min-w-0 leading-tight break-words ${teamNameTextClass}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: '1.25' }} title={team.name}>{team.name}</div>
                                                 </div>
                                                 <div className={teamStatsStackClass}>
                                                 <div className={`${teamStatTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
@@ -6470,33 +6378,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                     <div key={team.id} className="rounded-xl p-4 border-2" style={{ backgroundColor: '#111827', borderColor: '#1F2937' }}>
                                         <div className="flex justify-between items-start mb-3">
                                             <div className="flex items-center gap-3">
-                                                {(() => {
-                                                    const logoUrl = getTeamLogo(team.logoUrl);
-                                                    const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                    if (isProxyUrl) {
-                                                        return (
-                                                            <img
-                                                                key={`team-dynamics-${team.id}-${sessionName || 'default'}`}
-                                                                src={logoUrl}
-                                                                alt={`${team.name} logo`}
-                                                                width={40}
-                                                                height={40}
-                                                                className="object-contain flex-shrink-0"
-                                                            />
-                                                        );
-                                                    }
-                                                    return (
-                                                        <Image
-                                                            key={`team-dynamics-${team.id}-${sessionName || 'default'}`}
-                                                            src={logoUrl}
-                                                            alt={`${team.name} logo`}
-                                                            width={40}
-                                                            height={40}
-                                                            className="object-contain flex-shrink-0"
-                                                            unoptimized
-                                                        />
-                                                    );
-                                                })()}
+                                                <TeamLogo
+                                                    logoUrl={team.logoUrl}
+                                                    alt={`${team.name} logo`}
+                                                    size={40}
+                                                    className="object-contain flex-shrink-0"
+                                                />
                                                 <div className="min-w-0 flex-1">
                                                     <h3 className="text-base md:text-lg font-semibold break-normal leading-tight" style={{ color: '#E5E7EB' }}>{team.name}</h3>
                                                     <div className="text-xs mt-1" style={{ color: '#9CA3AF' }}>
@@ -6683,7 +6570,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                             }
                                         }}
                                         disabled={finalDisabled}
-                                        className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full min-h-0 overflow-hidden ${useCompactTeamCards ? 'flex flex-col h-full' : ''} ${selectedTeamId === team.id
+                                        className={`${teamCardPaddingClass} rounded-lg border-2 text-left transition-all min-w-0 w-full h-auto ${selectedTeamId === team.id
                                             ? 'shadow-md' // Active - will add custom style
                                             : finalDisabled
                                                 ? 'opacity-50 cursor-not-allowed'
@@ -6692,35 +6579,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         style={{ backgroundColor, borderColor }}
                                     >
                                         <div className={`flex items-start gap-1 w-full shrink-0 ${useCompactTeamCards ? 'mb-1' : 'mb-1.5'}`}>
-                                            {(() => {
-                                                const logoUrl = getTeamLogo(team.logoUrl);
-                                                const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                const logoSize = teamLogoSize;
-                                                if (isProxyUrl) {
-                                                    return (
-                                                        <img
-                                                            key={`team-select-${team.id}-${sessionName || 'default'}`}
-                                                            src={logoUrl}
-                                                            alt={`${team.name} logo`}
-                                                            width={logoSize}
-                                                            height={logoSize}
-                                                            className="object-contain flex-shrink-0 mt-0.5"
-                                                        />
-                                                    );
-                                                }
-                                                return (
-                                                    <Image
-                                                        key={`team-select-${team.id}-${sessionName || 'default'}`}
-                                                        src={logoUrl}
-                                                        alt={`${team.name} logo`}
-                                                        width={logoSize}
-                                                        height={logoSize}
-                                                        className="object-contain flex-shrink-0 mt-0.5"
-                                                        unoptimized
-                                                    />
-                                                );
-                                            })()}
-                                            <div className={`font-semibold flex-1 leading-tight break-words ${teamNameTextClass}${useCompactTeamCards ? ' line-clamp-2' : ''}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'break-word', lineHeight: '1.3' }} title={team.name}>{team.name}</div>
+                                            <TeamLogo
+                                                logoUrl={team.logoUrl}
+                                                alt={`${team.name} logo`}
+                                                size={teamLogoSize}
+                                                className="object-contain flex-shrink-0 mt-0.5"
+                                            />
+                                            <div className={`font-semibold flex-1 min-w-0 leading-tight break-words ${teamNameTextClass}`} style={{ color: '#E5E7EB', wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: '1.25' }} title={team.name}>{team.name}</div>
                                         </div>
                                         <div className={teamStatsStackClass}>
                                         <div className={`${teamStatTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
@@ -6731,19 +6596,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         </div>
                                         {/* Display category limits below Players */}
                                         {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
-                                            <div className={`${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
-                                                {Object.entries(auctionSettings.category_limits).map(([category, limit], index) => {
-                                                    // Count how many players of this category the team already has
-                                                    // Use originalPlayerPool to get category info, not the current players array
-                                                    // (which might be filtered to skipped players only)
+                                            <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
+                                                {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
                                                     const categoryCount = team.players.filter(p => {
                                                         const playerInPool = originalPlayerPool.find(pl => pl.name === p.name);
                                                         return playerInPool?.category === category;
                                                     }).length;
                                                     return (
-                                                        <span key={category}>
+                                                        <span key={category} className="whitespace-nowrap">
                                                             {category}: {categoryCount}/{limit}
-                                                            {index < Object.keys(auctionSettings.category_limits!).length - 1 && '  '}
                                                         </span>
                                                     );
                                                 })}
@@ -6816,32 +6677,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                     <span className="text-base font-bold" style={{ color: '#22C55E' }}>₹{player.bidAmount ? formatIndianNumber(player.bidAmount) : '0'}</span>
                                                 </div>
                                                 <div className="flex items-center gap-2 text-sm ml-11" style={{ color: '#9CA3AF' }}>
-                                                    {(() => {
-                                                        const playerTeam = player.teamId ? teamMap.get(player.teamId) : undefined;
-                                                        const logoUrl = getTeamLogo(playerTeam?.logoUrl);
-                                                        const isProxyUrl = logoUrl.startsWith('/api/proxy-image');
-                                                        if (isProxyUrl) {
-                                                            return (
-                                                                <img
-                                                                    src={logoUrl}
-                                                                    alt={`${player.teamName} logo`}
-                                                                    width={20}
-                                                                    height={20}
-                                                                    className="object-contain"
-                                                                />
-                                                            );
-                                                        }
-                                                        return (
-                                                            <Image
-                                                                src={logoUrl}
-                                                                alt={`${player.teamName} logo`}
-                                                                width={20}
-                                                                height={20}
-                                                                className="object-contain"
-                                                                unoptimized
-                                                            />
-                                                        );
-                                                    })()}
+                                                    <TeamLogo
+                                                        logoUrl={player.teamId ? teamMap.get(player.teamId)?.logoUrl : undefined}
+                                                        alt={`${player.teamName} logo`}
+                                                        size={20}
+                                                        className="object-contain"
+                                                    />
                                                     <span>{player.teamName}</span>
                                                 </div>
                                             </div>

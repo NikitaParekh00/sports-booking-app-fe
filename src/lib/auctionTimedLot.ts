@@ -9,6 +9,7 @@ export interface TimedAuctionSettings {
     minimum_bid: number;
     players_per_team: number;
     category_minimum_bids?: Record<string, number> | null;
+    category_limits?: Record<string, number> | null;
 }
 
 export function minBidForPlayer(
@@ -33,11 +34,106 @@ export async function loadTimedSettings(
         .eq('session_id', sessionId)
         .maybeSingle();
     if (!data) return null;
+    const limits = await supabase
+        .from('auction_settings')
+        .select('category_limits')
+        .eq('session_id', sessionId)
+        .maybeSingle();
     return {
         minimum_bid: Number(data.minimum_bid) || DEFAULT_MINIMUM_BID,
         players_per_team: Number(data.players_per_team) || 11,
         category_minimum_bids: (data.category_minimum_bids as Record<string, number>) ?? null,
+        category_limits: limits.error ? null : ((limits.data?.category_limits as Record<string, number>) ?? null),
     };
+}
+
+/** Money that must stay in the budget after buying this player, so the remaining slots can still be filled. */
+export function minimumReserveAfterThisBid(opts: {
+    rosterCategories: Array<string | null | undefined>;
+    buyingCategory: string | null | undefined;
+    playersPerTeam: number;
+    categoryLimits: Record<string, number>;
+    categoryMinimumBids: Record<string, number>;
+    defaultMinimumBid: number;
+}): number {
+    const categoryCounts: Record<string, number> = {};
+    let playersWithoutLimitedCategory = 0;
+
+    const countOne = (category: string | null | undefined) => {
+        if (category && opts.categoryLimits[category]) {
+            categoryCounts[category] = (categoryCounts[category] || 0) + 1;
+        } else {
+            playersWithoutLimitedCategory++;
+        }
+    };
+
+    for (const category of opts.rosterCategories) countOne(category);
+    countOne(opts.buyingCategory);
+
+    let total = 0;
+    for (const [category, limit] of Object.entries(opts.categoryLimits)) {
+        const remainingSlots = Math.max(0, limit - (categoryCounts[category] || 0));
+        const categoryMinBid = opts.categoryMinimumBids[category] || opts.defaultMinimumBid;
+        total += remainingSlots * categoryMinBid;
+    }
+
+    const totalLimitedSlots = Object.values(opts.categoryLimits).reduce((sum, limit) => sum + limit, 0);
+    const remainingUnlimitedSlots = Math.max(0, opts.playersPerTeam - totalLimitedSlots - playersWithoutLimitedCategory);
+    total += remainingUnlimitedSlots * opts.defaultMinimumBid;
+    return total;
+}
+
+export function categoryAlreadyFull(
+    rosterCategories: Array<string | null | undefined>,
+    buyingCategory: string | null | undefined,
+    categoryLimits: Record<string, number>
+): boolean {
+    if (!buyingCategory || !categoryLimits[buyingCategory]) return false;
+    const have = rosterCategories.filter((category) => category === buyingCategory).length;
+    return have >= categoryLimits[buyingCategory];
+}
+
+export async function loadRosterCategories(
+    supabase: SupabaseClient,
+    sessionId: string,
+    teamId: string
+): Promise<Array<string | null>> {
+    const { data: roster } = await supabase
+        .from('auction_players')
+        .select('player_name, player_category')
+        .eq('team_id', teamId);
+    if (!roster?.length) return [];
+
+    const { data: pool } = await supabase
+        .from('auction_player_pool')
+        .select('name, category')
+        .eq('session_id', sessionId);
+    const categoryByName = new Map((pool ?? []).map((row) => [row.name as string, (row.category as string | null) ?? null]));
+
+    return roster.map((row) => {
+        const fromPool = categoryByName.get(row.player_name as string);
+        if (fromPool) return fromPool;
+        const stored = row.player_category as string | null;
+        return stored && stored.trim() ? stored : null;
+    });
+}
+
+export function maxBidForRoster(opts: {
+    budget: number;
+    rosterCategories: Array<string | null | undefined>;
+    buyingCategory: string | null | undefined;
+    settings: TimedAuctionSettings | null;
+}): number {
+    const defaultMinimumBid = Number(opts.settings?.minimum_bid) > 0 ? Number(opts.settings?.minimum_bid) : DEFAULT_MINIMUM_BID;
+    const reserve = minimumReserveAfterThisBid({
+        rosterCategories: opts.rosterCategories,
+        buyingCategory: opts.buyingCategory,
+        playersPerTeam: opts.settings?.players_per_team || 11,
+        categoryLimits: opts.settings?.category_limits ?? {},
+        categoryMinimumBids: opts.settings?.category_minimum_bids ?? {},
+        defaultMinimumBid,
+    });
+    return opts.budget - reserve;
 }
 
 export async function findTeamForOwnerPhone(
@@ -228,7 +324,6 @@ async function commitOpenLot(
     const minBid = minBidForPlayer(target.player.category, settings);
 
     const updates: Record<string, unknown> = {
-        current_player_index: target.poolIndex,
         timed_lot_player_pool_id: target.player.id,
         lot_ends_at: null,
         current_bid_amount: minBid,
@@ -237,6 +332,8 @@ async function commitOpenLot(
     if (session.is_skipped_players_mode === true && target.skippedIndex != null) {
         updates.skipped_players_index = target.skippedIndex;
         updates.is_skipped_players_mode = true;
+    } else {
+        updates.current_player_index = target.poolIndex;
     }
 
     await supabase.from('auction_sessions').update(updates).eq('id', sessionId);
@@ -476,9 +573,17 @@ export async function resolveTimedLot(
                 .single();
             if (!team) continue;
 
-            const roster = await teamRosterCount(supabase, team.id);
+            const rosterCategories = await loadRosterCategories(supabase, sessionId, team.id);
+            const roster = rosterCategories.length || (await teamRosterCount(supabase, team.id));
             if (roster >= playersPerTeam) continue;
-            if (Number(team.budget) < amount) continue;
+            if (categoryAlreadyFull(rosterCategories, poolPlayer.category, settings?.category_limits ?? {})) continue;
+            const maxBid = maxBidForRoster({
+                budget: Number(team.budget),
+                rosterCategories,
+                buyingCategory: poolPlayer.category,
+                settings,
+            });
+            if (amount > maxBid + 0.01) continue;
 
             winner = { team_id: team.id, amount };
             break;
@@ -547,7 +652,6 @@ export async function resolveTimedLot(
         const lotCtx = await lotContextForPoolId(supabase, sessionId, session, poolId);
         const nextStart = lotCtx ? nextTimedLotStartIndex(session, lotCtx) : Number(session.current_player_index) + 1;
         const nextTarget = await findTimedLotTarget(supabase, sessionId, session, nextStart);
-        const auctionComplete = !nextTarget;
 
         await supabase
             .from('auction_sessions')
@@ -558,7 +662,6 @@ export async function resolveTimedLot(
                 current_bid_team_id: null,
                 timed_lot_player_pool_id: null,
                 lot_ends_at: null,
-                is_complete: auctionComplete,
             })
             .eq('id', sessionId);
 
@@ -575,7 +678,7 @@ export async function resolveTimedLot(
             playerName: poolPlayer.name,
             teamName: team.name,
             amount: winner.amount,
-            auctionComplete,
+            auctionComplete: false,
         };
     }
 
@@ -584,7 +687,6 @@ export async function resolveTimedLot(
     const lotCtx = await lotContextForPoolId(supabase, sessionId, session, poolId);
     const nextStart = lotCtx ? nextTimedLotStartIndex(session, lotCtx) : Number(session.current_player_index) + 1;
     const nextTarget = await findTimedLotTarget(supabase, sessionId, session, nextStart);
-    const auctionComplete = !nextTarget;
 
     const bidSummary = await loadLotBidsWithTeamNames(supabase, sessionId, poolId);
     const soldPlayerInfo = {
@@ -601,7 +703,6 @@ export async function resolveTimedLot(
             congratulations_modal_acknowledged: false,
             timed_lot_player_pool_id: null,
             lot_ends_at: null,
-            is_complete: auctionComplete,
         })
         .eq('id', sessionId);
 
@@ -616,7 +717,7 @@ export async function resolveTimedLot(
         sold: false,
         message: 'No valid bids; player remains unsold',
         playerName: poolPlayer.name,
-        auctionComplete,
+        auctionComplete: false,
     };
 }
 
@@ -656,7 +757,7 @@ export async function openLotAtIndex(
     if (!target) {
         await supabase
             .from('auction_sessions')
-            .update({ is_complete: true, lot_ends_at: null, timed_lot_player_pool_id: null })
+            .update({ lot_ends_at: null, timed_lot_player_pool_id: null })
             .eq('id', sessionId);
         return {
             ok: false,

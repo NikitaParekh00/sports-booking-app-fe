@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+    categoryAlreadyFull,
     findTeamForOwnerPhone,
+    loadRosterCategories,
     loadTimedSettings,
+    maxBidForRoster,
     minBidForPlayer,
     teamRosterCount,
 } from '@/lib/auctionTimedLot';
@@ -69,17 +72,43 @@ export async function POST(request: NextRequest) {
 
         const settings = await loadTimedSettings(supabase, sessionId);
         const floor = minBidForPlayer(player?.category, settings);
+        const rupees = (value: number) => `₹${Math.floor(value).toLocaleString('en-IN')}`;
         if (amount < floor) {
-            return NextResponse.json({ error: `Bid must be at least ₹${floor}` }, { status: 400 });
-        }
-        if (amount > Number(team.budget)) {
-            return NextResponse.json({ error: 'Bid exceeds your remaining budget' }, { status: 400 });
+            return NextResponse.json({ error: `Bid must be at least ${rupees(floor)}` }, { status: 400 });
         }
 
-        const roster = await teamRosterCount(supabase, team.id);
+        const rosterCategories = await loadRosterCategories(supabase, sessionId, team.id);
+        const roster = rosterCategories.length || (await teamRosterCount(supabase, team.id));
         const maxPlayers = settings?.players_per_team ?? 11;
         if (roster >= maxPlayers) {
             return NextResponse.json({ error: 'Your team roster is full' }, { status: 400 });
+        }
+        if (categoryAlreadyFull(rosterCategories, player?.category, settings?.category_limits ?? {})) {
+            return NextResponse.json(
+                { error: `Your team already has the maximum players in ${player?.category}` },
+                { status: 400 }
+            );
+        }
+
+        const maxBid = maxBidForRoster({
+            budget: Number(team.budget),
+            rosterCategories,
+            buyingCategory: player?.category,
+            settings,
+        });
+        if (maxBid < floor) {
+            return NextResponse.json(
+                { error: `Not enough budget left for the minimum bid of ${rupees(floor)}` },
+                { status: 400 }
+            );
+        }
+        if (amount > maxBid + 0.01) {
+            return NextResponse.json(
+                {
+                    error: `Maximum allowed bid is ${rupees(maxBid)}. The rest of the budget is kept for your remaining players.`,
+                },
+                { status: 400 }
+            );
         }
 
         const { error } = await supabase.from('auction_lot_bids').upsert(

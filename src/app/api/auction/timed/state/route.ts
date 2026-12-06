@@ -5,7 +5,9 @@ import {
     findTeamForOwnerPhone,
     findUnsoldFromIndex,
     loadOrderedPool,
+    loadRosterCategories,
     loadTimedSettings,
+    maxBidForRoster,
     minBidForPlayer,
     resolveTimedLot,
 } from '@/lib/auctionTimedLot';
@@ -97,6 +99,16 @@ export async function POST(request: NextRequest) {
         }
 
         const minBid = lotPlayer ? minBidForPlayer(lotPlayer.category, settings) : null;
+        let maxBid: number | null = null;
+        if (team && lotPlayer && minBid != null) {
+            const rosterCategories = await loadRosterCategories(supabase, sessionId, team.id);
+            maxBid = maxBidForRoster({
+                budget: Number(team.budget),
+                rosterCategories,
+                buyingCategory: lotPlayer.category,
+                settings,
+            });
+        }
 
         const lotStaged = Boolean(session.timed_lot_player_pool_id);
         const lotBiddingOpen = Boolean(
@@ -122,6 +134,7 @@ export async function POST(request: NextRequest) {
             lotOpen: lotBiddingOpen,
             lotPlayer,
             minBid,
+            maxBid,
             highBid: sealOtherBids ? null : highBid,
             bidCount: sealOtherBids ? 0 : bidCount,
             isAdmin,

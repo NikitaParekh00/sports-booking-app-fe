@@ -44,9 +44,16 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const contentType = response.headers.get('content-type') || '';
+    if (!contentType.startsWith('image/')) {
+      return NextResponse.json(
+        { error: 'Logo link did not return an image' },
+        { status: 502 }
+      );
+    }
+
     // Get the image data
     const imageBuffer = await response.arrayBuffer();
-    const contentType = response.headers.get('content-type') || 'image/jpeg';
 
     // Return the image with proper headers
     // Disable caching to prevent showing wrong images for different players

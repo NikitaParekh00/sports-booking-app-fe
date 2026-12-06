@@ -95,9 +95,22 @@ export default function AuctionOwnerTimedBidPanel({ sessionId, phone }: Props) {
 
     const submitBid = async () => {
         if (!phone || !sessionId) return;
-        const amount = Number(bidInput.replace(/,/g, ''));
+        const amount = Number(String(bidInput).replace(/,/g, ''));
+        const minBid = Number(state?.minBid ?? 0);
+        const maxBid = Number(state?.maxBid ?? NaN);
+        const rupees = (value: number) => `₹${Math.floor(value).toLocaleString('en-IN')}`;
         if (!Number.isFinite(amount) || amount <= 0) {
             alert('Enter a valid bid amount');
+            return;
+        }
+        if (Number.isFinite(minBid) && minBid > 0 && amount < minBid) {
+            alert(`Bid must be at least ${rupees(minBid)}`);
+            return;
+        }
+        if (Number.isFinite(maxBid) && amount > maxBid + 0.01) {
+            alert(
+                `Maximum allowed bid is ${rupees(maxBid)}. The rest of the budget is kept for your remaining players.`
+            );
             return;
         }
         setSubmitting(true);
@@ -186,7 +199,18 @@ export default function AuctionOwnerTimedBidPanel({ sessionId, phone }: Props) {
                         <>
                             <p className="text-sm" style={{ color: TEXT }}>
                                 Min bid: ₹{Number(state?.minBid ?? 0).toLocaleString('en-IN')}
+                                {state?.maxBid != null && (
+                                    <>
+                                        {' '}
+                                        · Max bid: ₹{Math.max(0, Number(state.maxBid)).toLocaleString('en-IN')}
+                                    </>
+                                )}
                             </p>
+                            {state?.maxBid != null && Number(state.maxBid) < Number(state?.minBid ?? 0) && (
+                                <p className="text-sm" style={{ color: '#F87171' }}>
+                                    Not enough budget left to place the minimum bid.
+                                </p>
+                            )}
                             {state?.myBid != null && (
                                 <p className="text-sm text-emerald-300">
                                     Your bid: ₹{Number(state.myBid).toLocaleString('en-IN')}
@@ -198,12 +222,18 @@ export default function AuctionOwnerTimedBidPanel({ sessionId, phone }: Props) {
                                 value={bidInput}
                                 onChange={(e) => setBidInput(e.target.value)}
                                 placeholder="Your bid (₹)"
+                                min={Number(state?.minBid ?? 0) || undefined}
+                                max={state?.maxBid != null ? Number(state.maxBid) : undefined}
                                 className="w-full px-3 py-2 rounded-lg border text-sm"
                                 style={{ backgroundColor: '#0F172A', borderColor: BLUE_BORDER, color: TEXT }}
                             />
                             <button
                                 type="button"
-                                disabled={submitting || !team}
+                                disabled={
+                                    submitting ||
+                                    !team ||
+                                    (state?.maxBid != null && Number(state.maxBid) < Number(state?.minBid ?? 0))
+                                }
                                 onClick={submitBid}
                                 className="w-full py-2.5 rounded-lg font-semibold text-sm disabled:opacity-50"
                                 style={{ backgroundColor: '#059669', color: '#fff' }}
