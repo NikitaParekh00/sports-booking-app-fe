@@ -2721,6 +2721,28 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         return getFilteredPlayersList();
     }, [isPlayerListSheetOpen, getFilteredPlayersList]);
 
+    // Keep sold flags in sync when opening the players list (all auction_players rows)
+    useEffect(() => {
+        if (!isPlayerListSheetOpen || !sessionId || originalPlayerPool.length === 0) return;
+        void (async () => {
+            const { data } = await supabase
+                .from('auction_players')
+                .select('player_name, player_pool_id')
+                .eq('session_id', sessionId);
+            if (!data) return;
+            const soldIds = boughtPoolIdsFromSoldRows(
+                data,
+                originalPlayerPool.map((p) => ({
+                    id: p.poolId ?? '',
+                    name: p.name,
+                    phone: p.phone,
+                    poolId: p.poolId,
+                })).filter((row) => row.id)
+            );
+            setBoughtPoolIds(soldIds);
+        })();
+    }, [isPlayerListSheetOpen, sessionId, originalPlayerPool, supabase]);
+
     // Create a map of team ID -> team for O(1) lookup instead of O(teams)
     const teamMap = useMemo(() => {
         const map = new Map<number, Team>();
@@ -2730,15 +2752,20 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         return map;
     }, [teams]);
 
-    // Create a map of player name -> team for O(1) lookup instead of O(teams × players)
-    const playerToTeamMap = useMemo(() => {
-        const map = new Map<string, { team: Team; bidAmount: number | undefined }>();
-        teams.forEach(team => {
-            team.players.forEach(player => {
-                map.set(player.name, { team, bidAmount: player.bidAmount });
+    // Sold list: team info by pool id (preferred) and by name
+    const playerToTeamLookup = useMemo(() => {
+        const byName = new Map<string, { team: Team; bidAmount: number | undefined }>();
+        const byPoolId = new Map<string, { team: Team; bidAmount: number | undefined }>();
+        teams.forEach((team) => {
+            team.players.forEach((player) => {
+                const entry = { team, bidAmount: player.bidAmount };
+                byName.set(player.name, entry);
+                if (player.poolId) {
+                    byPoolId.set(player.poolId, entry);
+                }
             });
         });
-        return map;
+        return { byName, byPoolId };
     }, [teams]);
 
     // Freeze skipped players list when sheet opens
@@ -6963,7 +6990,12 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                 {memoizedFilteredPlayers.map((player, idx) => {
                                     const isSold = isPlayerSold(player);
                                     // Get team info for sold players using optimized map lookup
-                                    const playerTeamInfo = isSold ? playerToTeamMap.get(player.name) : null;
+                                    const playerTeamInfo = isSold
+                                        ? (player.poolId
+                                              ? playerToTeamLookup.byPoolId.get(player.poolId)
+                                              : undefined) ??
+                                          playerToTeamLookup.byName.get(player.name)
+                                        : null;
                                     const playerTeam = playerTeamInfo?.team || null;
                                     const bidAmount = playerTeamInfo?.bidAmount;
 

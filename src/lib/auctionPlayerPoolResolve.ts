@@ -61,20 +61,37 @@ export type SoldPlayerRow = {
     player_pool_id?: string | null;
 };
 
-/** Sold players: prefer player_pool_id; else unique name match in pool. */
+export function poolPlayerNamesMatch(a: string, b: string): boolean {
+    return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
+function poolRowsForSaleName(
+    saleName: string,
+    pool: Array<{ poolId?: string; id?: string; name: string }>
+): Array<{ poolId?: string; id?: string; name: string }> {
+    return pool.filter((p) => poolPlayerNamesMatch(p.name, saleName));
+}
+
+/** Sold players: player_pool_id + infer missing ids (duplicate names, case variants). */
 export function boughtPoolIdsFromSoldRows(
     sold: SoldPlayerRow[],
-    pool: Array<{ id: string; name: string; phone?: string | null }>
+    pool: Array<{ id: string; name: string; phone?: string | null; poolId?: string }>
 ): Set<string> {
+    const poolWithIds = pool.map((p) => ({
+        ...p,
+        poolId: p.poolId ?? p.id,
+    }));
+    const inferred = inferPoolIdForSales(sold, poolWithIds);
     const ids = new Set<string>();
-    for (const row of sold) {
+    for (const row of inferred) {
         if (row.player_pool_id) {
             ids.add(String(row.player_pool_id));
             continue;
         }
-        const matches = pool.filter((p) => p.name === row.player_name);
+        const matches = poolRowsForSaleName(row.player_name, poolWithIds);
         if (matches.length === 1) {
-            ids.add(matches[0].id);
+            const id = matches[0].poolId ?? matches[0].id;
+            if (id) ids.add(String(id));
         }
     }
     return ids;
@@ -154,10 +171,14 @@ export function inferPoolIdForSales<T extends { player_name: string; player_pool
     }
     return sales.map((sale) => {
         if (sale.player_pool_id) return sale;
-        const sameName = originalPlayerPool.filter((p) => p.name === sale.player_name && p.poolId);
+        const sameName = originalPlayerPool.filter(
+            (p) => poolPlayerNamesMatch(p.name, sale.player_name) && p.poolId
+        );
         if (sameName.length === 0) return sale;
         const available = sameName.filter((p) => p.poolId && !used.has(p.poolId));
-        const pick = available.length === 1 ? available[0] : sameName.length === 1 ? sameName[0] : undefined;
+        const pick =
+            available[0] ??
+            (sameName.length === 1 && sameName[0].poolId ? sameName[0] : undefined);
         if (!pick?.poolId) return sale;
         used.add(pick.poolId);
         return { ...sale, player_pool_id: pick.poolId };
