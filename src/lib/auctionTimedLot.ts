@@ -704,7 +704,7 @@ export async function resolveTimedLot(
             .update({
                 sold_player_info: soldPlayerInfo,
                 congratulations_modal_acknowledged: false,
-                current_bid_amount: floor,
+                current_bid_amount: minBidForPlayer(poolPlayer.category, settings),
                 current_bid_team_id: null,
                 timed_lot_player_pool_id: null,
                 lot_ends_at: null,
