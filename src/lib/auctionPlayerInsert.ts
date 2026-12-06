@@ -61,7 +61,7 @@ export async function fetchAuctionPlayerSales<T extends Record<string, unknown>>
         .select(columnsWithPoolId)
         .eq('session_id', sessionId);
     if (!withPool.error) {
-        return { data: (withPool.data ?? []) as T[], error: null };
+        return { data: (withPool.data ?? []) as unknown as T[], error: null };
     }
     if (!missingColumnError(withPool.error, 'player_pool_id')) {
         return { data: null, error: withPool.error };
@@ -70,7 +70,7 @@ export async function fetchAuctionPlayerSales<T extends Record<string, unknown>>
         .from('auction_players')
         .select(columnsWithoutPoolId)
         .eq('session_id', sessionId);
-    return { data: (withoutPool.data ?? null) as T[] | null, error: withoutPool.error };
+    return { data: (withoutPool.data ?? null) as unknown as T[] | null, error: withoutPool.error };
 }
 
 export function formatAuctionInsertError(error: PostgrestError | null): string {
