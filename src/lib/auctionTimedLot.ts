@@ -600,7 +600,6 @@ export async function resolveTimedLot(
     }
 
     const settings = await loadTimedSettings(supabase, sessionId);
-    const floor = minBidForPlayer(poolPlayer.category, settings);
     const playersPerTeam = settings?.players_per_team ?? 11;
 
     const { data: bids } = await supabase
@@ -616,7 +615,7 @@ export async function resolveTimedLot(
     if (bids?.length) {
         for (const b of bids) {
             const amount = Number(b.amount);
-            if (!Number.isFinite(amount) || amount < floor) continue;
+            if (!Number.isFinite(amount) || amount <= 0) continue;
 
             const { data: team } = await supabase
                 .from('auction_teams')
@@ -629,13 +628,6 @@ export async function resolveTimedLot(
             const roster = rosterCategories.length || (await teamRosterCount(supabase, team.id));
             if (roster >= playersPerTeam) continue;
             if (categoryAlreadyFull(rosterCategories, poolPlayer.category, settings?.category_limits ?? {})) continue;
-            const maxBid = maxBidForRoster({
-                budget: Number(team.budget),
-                rosterCategories,
-                buyingCategory: poolPlayer.category,
-                settings,
-            });
-            if (amount > maxBid + 0.01) continue;
 
             winner = { team_id: team.id, amount };
             break;

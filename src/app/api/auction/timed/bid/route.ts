@@ -4,8 +4,6 @@ import {
     findTeamForOwnerPhone,
     loadRosterCategories,
     loadTimedSettings,
-    maxBidForRoster,
-    minBidForPlayer,
     teamRosterCount,
 } from '@/lib/auctionTimedLot';
 import { getServiceSupabase, hasServiceRoleKey } from '@/lib/supabaseService';
@@ -71,10 +69,8 @@ export async function POST(request: NextRequest) {
             .single();
 
         const settings = await loadTimedSettings(supabase, sessionId);
-        const floor = minBidForPlayer(player?.category, settings);
-        const rupees = (value: number) => `₹${Math.floor(value).toLocaleString('en-IN')}`;
-        if (amount < floor) {
-            return NextResponse.json({ error: `Bid must be at least ${rupees(floor)}` }, { status: 400 });
+        if (amount <= 0) {
+            return NextResponse.json({ error: 'Enter a bid amount' }, { status: 400 });
         }
 
         const rosterCategories = await loadRosterCategories(supabase, sessionId, team.id);
@@ -86,27 +82,6 @@ export async function POST(request: NextRequest) {
         if (categoryAlreadyFull(rosterCategories, player?.category, settings?.category_limits ?? {})) {
             return NextResponse.json(
                 { error: `Your team already has the maximum players in ${player?.category}` },
-                { status: 400 }
-            );
-        }
-
-        const maxBid = maxBidForRoster({
-            budget: Number(team.budget),
-            rosterCategories,
-            buyingCategory: player?.category,
-            settings,
-        });
-        if (maxBid < floor) {
-            return NextResponse.json(
-                { error: `Not enough budget left for the minimum bid of ${rupees(floor)}` },
-                { status: 400 }
-            );
-        }
-        if (amount > maxBid + 0.01) {
-            return NextResponse.json(
-                {
-                    error: `Maximum allowed bid is ${rupees(maxBid)}. The rest of the budget is kept for your remaining players.`,
-                },
                 { status: 400 }
             );
         }
