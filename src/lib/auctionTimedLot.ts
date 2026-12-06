@@ -17,8 +17,12 @@ export function minBidForPlayer(
     category: string | null | undefined,
     settings: TimedAuctionSettings | null
 ): number {
-    if (category && settings?.category_minimum_bids?.[category]) {
-        const c = Number(settings.category_minimum_bids[category]);
+    if (category && settings?.category_minimum_bids) {
+        const want = category.trim().toLowerCase();
+        const key = Object.keys(settings.category_minimum_bids).find(
+            (name) => name.trim().toLowerCase() === want
+        );
+        const c = key != null ? Number(settings.category_minimum_bids[key]) : NaN;
         if (Number.isFinite(c) && c > 0) return c;
     }
     const base = Number(settings?.minimum_bid);
@@ -61,8 +65,12 @@ export function minimumReserveAfterThisBid(opts: {
     let playersWithoutLimitedCategory = 0;
 
     const countOne = (category: string | null | undefined) => {
-        if (category && opts.categoryLimits[category]) {
-            categoryCounts[category] = (categoryCounts[category] || 0) + 1;
+        const want = category?.trim().toLowerCase();
+        const key = want
+            ? Object.keys(opts.categoryLimits).find((name) => name.trim().toLowerCase() === want)
+            : undefined;
+        if (key && opts.categoryLimits[key]) {
+            categoryCounts[key] = (categoryCounts[key] || 0) + 1;
         } else {
             playersWithoutLimitedCategory++;
         }
@@ -89,9 +97,15 @@ export function categoryAlreadyFull(
     buyingCategory: string | null | undefined,
     categoryLimits: Record<string, number>
 ): boolean {
-    if (!buyingCategory || !categoryLimits[buyingCategory]) return false;
-    const have = rosterCategories.filter((category) => category === buyingCategory).length;
-    return have >= categoryLimits[buyingCategory];
+    const want = buyingCategory?.trim().toLowerCase();
+    const key = want
+        ? Object.keys(categoryLimits).find((name) => name.trim().toLowerCase() === want)
+        : undefined;
+    if (!key || !categoryLimits[key]) return false;
+    const have = rosterCategories.filter(
+        (category) => category?.trim().toLowerCase() === want
+    ).length;
+    return have >= categoryLimits[key];
 }
 
 export async function loadRosterCategories(
@@ -120,7 +134,9 @@ export async function loadRosterCategories(
         const stored = row.player_category as string | null;
         if (stored && stored.trim()) return stored.trim();
         const name = row.player_name as string;
-        const matches = (pool ?? []).filter((p) => p.name === name);
+        const matches = (pool ?? []).filter(
+            (p) => String(p.name).trim().toLowerCase() === name.trim().toLowerCase()
+        );
         if (matches.length === 1 && matches[0].category) {
             return (matches[0].category as string) ?? null;
         }

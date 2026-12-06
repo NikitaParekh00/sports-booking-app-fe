@@ -1043,19 +1043,66 @@ export default function AuctionAdminPage() {
     }
   };
 
+  const parseCsvLine = (line: string): string[] => {
+    const cells: string[] = [];
+    let current = '';
+    let inQuotes = false;
+    let braceDepth = 0;
+
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQuotes) {
+        if (ch === '"') {
+          if (line[i + 1] === '"') {
+            current += '"';
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          current += ch;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inQuotes = true;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        current += ch;
+        continue;
+      }
+      if (ch === '}' && braceDepth > 0) {
+        braceDepth -= 1;
+        current += ch;
+        continue;
+      }
+      if (ch === ',' && braceDepth === 0) {
+        cells.push(current.trim());
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    cells.push(current.trim());
+    return cells;
+  };
+
   const parseCSV = (csvText: string): any[] => {
-    const lines = csvText.split('\n').filter(line => line.trim());
+    const lines = csvText.replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => line.trim());
     if (lines.length < 2) return [];
 
-    const headers = lines[0].split(',').map(h => h.trim().replace(/^"|"$/g, ''));
+    const headers = parseCsvLine(lines[0]).map(h => h.trim());
     const players: any[] = [];
 
     for (let i = 1; i < lines.length; i++) {
-      const values = lines[i].split(',').map(v => v.trim().replace(/^"|"$/g, ''));
-      if (values.length === 0 || !values[0]) continue; // Skip empty rows
+      const values = parseCsvLine(lines[i]);
+      if (values.length === 0 || !values[0]) continue;
 
       const player: any = {};
       headers.forEach((header, index) => {
+        if (!header) return;
         player[header] = values[index] || '';
       });
       players.push(player);

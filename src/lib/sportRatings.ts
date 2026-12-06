@@ -33,11 +33,6 @@ export const PLAYER_CSV_RATING_COLUMNS = AUCTION_RATED_SPORT_KEYS.map(
     (sport) => `rating_${sport}` as `rating_${AuctionRatedSportKey}`
 );
 
-/** Old template columns still accepted on CSV upload */
-const LEGACY_CSV_RATING_COLUMNS: Record<string, AuctionRatedSportKey> = {
-    rating_pickleball: 'pickle',
-};
-
 const SPORT_KEY_ALIASES: Record<string, AuctionRatedSportKey> = {
     pickle: 'pickle',
     pickleball: 'pickle',
@@ -52,7 +47,8 @@ const SPORT_KEY_ALIASES: Record<string, AuctionRatedSportKey> = {
 };
 
 export function normalizeSportRatingKey(raw: string): string {
-    const compact = raw.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    let compact = raw.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+    compact = compact.replace(/^rating\s+/, '').replace(/\s+rating$/, '').trim();
     if (!compact) return raw.trim().toLowerCase();
     if (SPORT_KEY_ALIASES[compact]) return SPORT_KEY_ALIASES[compact];
     const underscored = compact.replace(/\s+/g, '_');
@@ -95,15 +91,32 @@ export function parseSportRatings(raw: unknown): SportRatingsMap {
         return out;
     }
 
-    const text = String(raw).trim();
+    let text = String(raw).trim();
     if (!text) return {};
 
-    if (text.startsWith('{')) {
-        try {
-            return parseSportRatings(JSON.parse(text));
-        } catch {
-            return {};
+    if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
+        text = text.slice(1, -1).trim();
+    }
+
+    const braceStart = text.indexOf('{');
+    const braceEnd = text.lastIndexOf('}');
+    if (braceStart >= 0 && braceEnd > braceStart) {
+        const body = text.slice(braceStart, braceEnd + 1);
+        const attempts = [
+            body,
+            body.replace(/'/g, '"'),
+            body.replace(/([{,]\s*)([A-Za-z_][\w ]*)(\s*:)/g, '$1"$2"$3'),
+        ];
+        for (const attempt of attempts) {
+            try {
+                const parsed = JSON.parse(attempt);
+                if (typeof parsed === 'string') return parseSportRatings(parsed);
+                if (parsed && typeof parsed === 'object') return parseSportRatings(parsed);
+            } catch {
+                /* try the next shape */
+            }
         }
+        text = body.slice(1, -1);
     }
 
     const out: SportRatingsMap = {};
@@ -164,27 +177,43 @@ export function sportRatingsForDb(raw: unknown): SportRatingsMap | null {
     return Object.keys(parsed).length > 0 ? parsed : null;
 }
 
-/** Merge optional sport_ratings column with rating_* columns from a CSV row. */
-export function sportRatingsFromCsvRow(row: Record<string, unknown>): SportRatingsMap {
-    const out = { ...parseSportRatings(row.sport_ratings) };
+const SPORT_RATINGS_CSV_HEADERS = [
+    'sport_ratings',
+    'sports_rating',
+    'sports_ratings',
+    'sport_rating',
+];
 
-    for (const col of PLAYER_CSV_RATING_COLUMNS) {
-        const sport = col.replace(/^rating_/, '');
-        const val = row[col];
-        if (val == null || String(val).trim() === '') continue;
-        const n = parseFloat(String(val));
-        if (Number.isFinite(n) && n > 0) {
-            out[normalizeSportRatingKey(sport)] = clampRating(n);
-        }
+function csvCell(row: Record<string, unknown>, names: string[]): unknown {
+    const wanted = new Set(names.map((name) => name.toLowerCase()));
+    for (const [key, value] of Object.entries(row)) {
+        if (wanted.has(key.trim().toLowerCase())) return value;
     }
+    return undefined;
+}
 
-    for (const [legacyCol, sport] of Object.entries(LEGACY_CSV_RATING_COLUMNS)) {
-        const val = row[legacyCol];
-        if (val == null || String(val).trim() === '') continue;
-        const n = parseFloat(String(val));
-        if (Number.isFinite(n) && n > 0) {
-            out[sport] = clampRating(n);
-        }
+function ratingFromCell(val: unknown): number | null {
+    if (val == null || String(val).trim() === '') return null;
+    const n = parseFloat(String(val));
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return clampRating(n);
+}
+
+function isRatingColumnHeader(header: string): boolean {
+    const name = header.trim().toLowerCase();
+    return name.startsWith('rating') || name.endsWith('rating') || name.includes('_rating') || name.includes('rating_');
+}
+
+/** sport_rating(s) JSON is copied onto pickle, padel, table_tennis, badminton, carrom, and chess. */
+export function sportRatingsFromCsvRow(row: Record<string, unknown>): SportRatingsMap {
+    const out = { ...parseSportRatings(csvCell(row, SPORT_RATINGS_CSV_HEADERS)) };
+
+    for (const [header, val] of Object.entries(row)) {
+        if (!isRatingColumnHeader(header)) continue;
+        const sport = normalizeSportRatingKey(header);
+        if (!(AUCTION_RATED_SPORT_KEYS as readonly string[]).includes(sport)) continue;
+        const rating = ratingFromCell(val);
+        if (rating != null) out[sport] = rating;
     }
 
     return out;

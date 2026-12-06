@@ -84,8 +84,12 @@ export function boughtPoolIdsFromSoldRows(
     const inferred = inferPoolIdForSales(sold, poolWithIds);
     const ids = new Set<string>();
     for (const row of inferred) {
-        if (row.player_pool_id) {
-            ids.add(String(row.player_pool_id));
+        const poolId = row.player_pool_id ? String(row.player_pool_id) : '';
+        const idStillInPool =
+            poolId &&
+            poolWithIds.some((p) => String(p.poolId ?? p.id) === poolId);
+        if (idStillInPool) {
+            ids.add(poolId);
             continue;
         }
         const matches = poolRowsForSaleName(row.player_name, poolWithIds);
@@ -145,10 +149,29 @@ export function limitCategoryKey(
     categoryLimits: Record<string, number>
 ): string | undefined {
     if (!resolvedCategory) return undefined;
-    const match = Object.keys(categoryLimits).find(
-        (key) => key.toLowerCase() === resolvedCategory.trim().toLowerCase()
-    );
-    return match;
+    const want = resolvedCategory.trim().toLowerCase();
+    return Object.keys(categoryLimits).find((key) => key.trim().toLowerCase() === want);
+}
+
+/** One row per category, ignoring letter case. Duplicate keys keep the larger limit. */
+export function mergedCategoryLimits(
+    limits: Record<string, number>
+): Array<{ label: string; limit: number }> {
+    const map = new Map<string, { label: string; limit: number }>();
+    for (const [category, limit] of Object.entries(limits)) {
+        const trimmed = category.trim();
+        const key = trimmed.toLowerCase();
+        if (!key) continue;
+        const amount = Number(limit) || 0;
+        const current = map.get(key);
+        if (!current) {
+            map.set(key, { label: trimmed, limit: amount });
+            continue;
+        }
+        current.limit = Math.max(current.limit, amount);
+        if (trimmed !== key) current.label = trimmed;
+    }
+    return Array.from(map.values());
 }
 
 export function rosterCategoryMatches(
@@ -170,7 +193,12 @@ export function inferPoolIdForSales<T extends { player_name: string; player_pool
         if (sale.player_pool_id) used.add(String(sale.player_pool_id));
     }
     return sales.map((sale) => {
-        if (sale.player_pool_id) return sale;
+        if (
+            sale.player_pool_id &&
+            originalPlayerPool.some((p) => p.poolId === String(sale.player_pool_id))
+        ) {
+            return sale;
+        }
         const sameName = originalPlayerPool.filter(
             (p) => poolPlayerNamesMatch(p.name, sale.player_name) && p.poolId
         );
@@ -213,7 +241,10 @@ export function rosterSlotCountByName(
         const playerInPool =
             (p.poolId
                 ? originalPlayerPool.find((pl) => pl.poolId === p.poolId)
-                : undefined) ?? originalPlayerPool.find((pl) => pl.name === p.name);
+                : undefined) ??
+            originalPlayerPool.find(
+                (pl) => pl.name.trim().toLowerCase() === p.name.trim().toLowerCase()
+            );
         const cat = playerInPool?.category?.trim().toLowerCase();
         return cat === want;
     }).length;

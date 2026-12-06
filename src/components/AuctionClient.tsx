@@ -25,6 +25,7 @@ import {
     playerSoldInSet,
     inferPoolIdForSales,
     limitCategoryKey,
+    mergedCategoryLimits,
     rosterPlayerFromSale,
     rosterSlotCountByName,
     teamWithinCategoryLimit,
@@ -573,7 +574,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
     const getMinimumBidForPlayer = (player: Player | null | undefined): number => {
         // First, check if there's a category-specific minimum bid set in category_minimum_bids
         if (player?.category && auctionSettings?.category_minimum_bids) {
-            const categoryMinBid = auctionSettings.category_minimum_bids[player.category];
+            const categoryKey = limitCategoryKey(player.category, auctionSettings.category_minimum_bids);
+            const categoryMinBid = categoryKey
+                ? auctionSettings.category_minimum_bids[categoryKey]
+                : undefined;
             if (categoryMinBid != null && categoryMinBid > 0) {
                 return categoryMinBid;
             }
@@ -721,9 +725,17 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 const id = originalPlayerPool[idx]?.poolId;
                 if (id && boughtPoolIds.has(id)) return true;
             }
-            return false;
+            const name = player.name.trim().toLowerCase();
+            if (!name) return false;
+            const sameName = originalPlayerPool.filter(
+                (p) => p.name.trim().toLowerCase() === name
+            );
+            if (sameName.length !== 1) return false;
+            return teams.some((team) =>
+                team.players.some((rosterPlayer) => rosterPlayer.name.trim().toLowerCase() === name)
+            );
         },
-        [boughtPoolIds, originalPlayerPool]
+        [boughtPoolIds, originalPlayerPool, teams]
     );
     const originalPlayerPoolRef = useRef<Player[]>([]); // Ref for originalPlayerPool to use in subscriptions
     const [pdfGeneratingTeamId, setPdfGeneratingTeamId] = useState<number | null>(null); // Track which team is generating PDF
@@ -2950,7 +2962,13 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             return;
         }
         if (!withinCategoryLimit) {
-            const categoryLimit = auctionSettings?.category_limits?.[currentPlayerCategory || ''];
+            const categoryKey = limitCategoryKey(
+                currentPlayerCategory,
+                auctionSettings?.category_limits ?? {}
+            );
+            const categoryLimit = categoryKey
+                ? auctionSettings?.category_limits?.[categoryKey]
+                : undefined;
             alert(`Team ${team.name} has reached the limit of ${categoryLimit} player(s) in category ${currentPlayerCategory}.`);
             return;
         }
@@ -5707,15 +5725,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 {/* Display category limits below Players */}
                                                 {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
                                                     <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
-                                                        {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
+                                                        {mergedCategoryLimits(auctionSettings.category_limits).map(({ label, limit }) => {
                                                             const categoryCount = rosterSlotCountByName(
                                                                 team.players,
                                                                 originalPlayerPool,
-                                                                category
+                                                                label
                                                             );
                                                             return (
-                                                                <span key={category} className="whitespace-nowrap">
-                                                                    {category}: {categoryCount}/{limit}
+                                                                <span key={label.toLowerCase()} className="whitespace-nowrap">
+                                                                    {label}: {categoryCount}/{limit}
                                                                 </span>
                                                             );
                                                         })}
@@ -6725,15 +6743,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         {/* Display category limits below Players */}
                                         {auctionSettings?.category_limits && Object.keys(auctionSettings.category_limits).length > 0 && (
                                             <div className={`flex flex-wrap gap-x-1.5 gap-y-0.5 ${teamCategoryTextClass} ${teamStatLineClass}`} style={{ color: '#FFFFFF' }}>
-                                                {Object.entries(auctionSettings.category_limits).map(([category, limit]) => {
+                                                {mergedCategoryLimits(auctionSettings.category_limits).map(({ label, limit }) => {
                                                     const categoryCount = rosterSlotCountByName(
                                                         team.players,
                                                         originalPlayerPool,
-                                                        category
+                                                        label
                                                     );
                                                     return (
-                                                        <span key={category} className="whitespace-nowrap">
-                                                            {category}: {categoryCount}/{limit}
+                                                        <span key={label.toLowerCase()} className="whitespace-nowrap">
+                                                            {label}: {categoryCount}/{limit}
                                                         </span>
                                                     );
                                                 })}
@@ -6969,7 +6987,17 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                         </div>
                         {/* Category Filter */}
                         {(() => {
-                            const uniqueCategories = Array.from(new Set(originalPlayerPool.map(p => p.category).filter((cat): cat is string => Boolean(cat)))).sort();
+                            const categoryByKey = new Map<string, string>();
+                            for (const raw of originalPlayerPool.map((p) => p.category).filter((cat): cat is string => Boolean(cat))) {
+                                const trimmed = raw.trim();
+                                const key = trimmed.toLowerCase();
+                                if (!key) continue;
+                                const current = categoryByKey.get(key);
+                                if (!current || (trimmed !== trimmed.toLowerCase() && current === current.toLowerCase())) {
+                                    categoryByKey.set(key, trimmed);
+                                }
+                            }
+                            const uniqueCategories = Array.from(categoryByKey.entries()).sort((a, b) => a[1].localeCompare(b[1]));
                             if (uniqueCategories.length === 0) return null;
 
                             return (
@@ -6989,15 +7017,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         >
                                             All
                                         </button>
-                                        {uniqueCategories.map((category) => (
+                                        {uniqueCategories.map(([key, category]) => (
                                             <button
-                                                key={category}
-                                                onClick={() => setSelectedCategoryFilter(category || 'All')}
-                                                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${selectedCategoryFilter === category
+                                                key={key}
+                                                onClick={() => setSelectedCategoryFilter(key)}
+                                                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${selectedCategoryFilter.trim().toLowerCase() === key
                                                     ? 'text-white'
                                                     : 'border'
                                                     }`}
-                                                style={selectedCategoryFilter === category
+                                                style={selectedCategoryFilter.trim().toLowerCase() === key
                                                     ? { backgroundColor: '#E11D48' }
                                                     : { backgroundColor: '#1F2937', color: '#9CA3AF', borderColor: '#1F2937' }
                                                 }
