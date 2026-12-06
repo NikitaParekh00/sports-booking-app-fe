@@ -49,6 +49,30 @@ export async function insertAuctionPlayerSale(
     return { error };
 }
 
+/** Read sold rows. Falls back when player_pool_id is not on auction_players yet. */
+export async function fetchAuctionPlayerSales<T extends Record<string, unknown>>(
+    supabase: SupabaseClient,
+    sessionId: string,
+    columnsWithPoolId: string,
+    columnsWithoutPoolId: string
+): Promise<{ data: T[] | null; error: PostgrestError | null }> {
+    const withPool = await supabase
+        .from('auction_players')
+        .select(columnsWithPoolId)
+        .eq('session_id', sessionId);
+    if (!withPool.error) {
+        return { data: (withPool.data ?? []) as T[], error: null };
+    }
+    if (!missingColumnError(withPool.error, 'player_pool_id')) {
+        return { data: null, error: withPool.error };
+    }
+    const withoutPool = await supabase
+        .from('auction_players')
+        .select(columnsWithoutPoolId)
+        .eq('session_id', sessionId);
+    return { data: (withoutPool.data ?? null) as T[] | null, error: withoutPool.error };
+}
+
 export function formatAuctionInsertError(error: PostgrestError | null): string {
     if (!error) return 'Unknown error';
     if (error.code === '23505') {

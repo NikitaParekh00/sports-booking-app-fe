@@ -12,6 +12,7 @@ import { AUCTION_STATS_FIELD_LABELS } from '@/lib/auctionPlayerStatsFields';
 import { isAuctionAdminPhone } from '@/lib/auctionAccess';
 import { AUCTION_HUB_PATH } from '@/lib/postLoginRedirect';
 import {
+    fetchAuctionPlayerSales,
     formatAuctionInsertError,
     insertAuctionPlayerSale,
 } from '@/lib/auctionPlayerInsert';
@@ -1305,10 +1306,18 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             .eq('session_id', sessionId)
             .order('team_number', { ascending: true });
 
-        const { data: playersData } = await supabase
-            .from('auction_players')
-            .select('team_id, player_name, bid_amount, player_pool_id, player_category')
-            .eq('session_id', sessionId);
+        const { data: playersData } = await fetchAuctionPlayerSales<{
+            team_id: string;
+            player_name: string;
+            bid_amount: number;
+            player_pool_id?: string | null;
+            player_category?: string | null;
+        }>(
+            supabase,
+            sessionId,
+            'team_id, player_name, bid_amount, player_pool_id, player_category',
+            'team_id, player_name, bid_amount, player_category'
+        );
 
         if (teamsData && playersData) {
             let pool = originalPlayerPoolRef.current;
@@ -1902,10 +1911,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                             const isUnbiddedMode = playersRef.current.length < originalPlayerPoolRef.current.length;
                             if (isUnbiddedMode) {
                                 // Query fresh data to ensure we have the latest bought players
-                                const { data: playersData } = await supabase
-                                    .from('auction_players')
-                                    .select('player_name, player_pool_id')
-                                    .eq('session_id', sessionId);
+                                const { data: playersData } = await fetchAuctionPlayerSales<{
+                                    player_name: string;
+                                    player_pool_id?: string | null;
+                                }>(
+                                    supabase,
+                                    sessionId,
+                                    'player_name, player_pool_id',
+                                    'player_name'
+                                );
                                 
                                 if (playersData) {
                                     const pool = originalPlayerPoolRef.current;
@@ -2118,10 +2132,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                 // Update players list FIRST (before reloadTeams) using fresh data from database
                 // This ensures session subscription has correct data when it fires
                 if (!isSkippedPlayersModeRef.current && originalPlayerPoolRef.current.length > 0) {
-                    const { data: playersData } = await supabase
-                        .from('auction_players')
-                        .select('player_name, player_pool_id')
-                        .eq('session_id', sessionId);
+                    const { data: playersData } = await fetchAuctionPlayerSales<{
+                        player_name: string;
+                        player_pool_id?: string | null;
+                    }>(
+                        supabase,
+                        sessionId,
+                        'player_name, player_pool_id',
+                        'player_name'
+                    );
                     
                     if (playersData) {
                         const pool = originalPlayerPoolRef.current;
@@ -2673,7 +2692,10 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
 
         // Apply category filter
         if (selectedCategoryFilter !== 'All') {
-            filtered = filtered.filter(player => player.category === selectedCategoryFilter);
+            const wantCategory = selectedCategoryFilter.trim().toLowerCase();
+            filtered = filtered.filter(
+                (player) => (player.category ?? '').trim().toLowerCase() === wantCategory
+            );
         }
 
         // Sort sold players in ascending order by numeric prefix in name, others remain shuffled
@@ -2725,10 +2747,15 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
     useEffect(() => {
         if (!isPlayerListSheetOpen || !sessionId || originalPlayerPool.length === 0) return;
         void (async () => {
-            const { data } = await supabase
-                .from('auction_players')
-                .select('player_name, player_pool_id')
-                .eq('session_id', sessionId);
+            const { data } = await fetchAuctionPlayerSales<{
+                player_name: string;
+                player_pool_id?: string | null;
+            }>(
+                supabase,
+                sessionId,
+                'player_name, player_pool_id',
+                'player_name'
+            );
             if (!data) return;
             const soldIds = boughtPoolIdsFromSoldRows(
                 data,
@@ -2759,7 +2786,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
         teams.forEach((team) => {
             team.players.forEach((player) => {
                 const entry = { team, bidAmount: player.bidAmount };
-                byName.set(player.name, entry);
+                byName.set(player.name.trim().toLowerCase(), entry);
                 if (player.poolId) {
                     byPoolId.set(player.poolId, entry);
                 }
@@ -6994,7 +7021,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                         ? (player.poolId
                                               ? playerToTeamLookup.byPoolId.get(player.poolId)
                                               : undefined) ??
-                                          playerToTeamLookup.byName.get(player.name)
+                                          playerToTeamLookup.byName.get(player.name.trim().toLowerCase())
                                         : null;
                                     const playerTeam = playerTeamInfo?.team || null;
                                     const bidAmount = playerTeamInfo?.bidAmount;

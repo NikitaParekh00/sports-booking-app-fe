@@ -11,7 +11,7 @@ SET player_pool_id = app.id,
     player_category = COALESCE(NULLIF(TRIM(ap.player_category), ''), app.category, ap.player_category)
 FROM public.auction_player_pool app
 WHERE ap.session_id = app.session_id
-  AND ap.player_name = app.name
+  AND trim(lower(ap.player_name)) = trim(lower(app.name))
   AND ap.player_pool_id IS NULL
   AND (
       SELECT COUNT(*)
@@ -37,7 +37,7 @@ SET player_category = app.category,
     player_pool_id = COALESCE(ap.player_pool_id, app.id)
 FROM public.auction_player_pool app
 WHERE ap.session_id = app.session_id
-  AND ap.player_name = app.name
+  AND trim(lower(ap.player_name)) = trim(lower(app.name))
   AND ap.player_pool_id IS NULL
   AND app.category IS NOT NULL
   AND trim(app.category) <> ''
