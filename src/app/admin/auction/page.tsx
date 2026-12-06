@@ -219,7 +219,7 @@ export default function AuctionAdminPage() {
   const saveLotDuration = useCallback(async (raw: string) => {
     if (!selectedSessionForSettings) return;
     const seconds = Number(raw);
-    if (!Number.isFinite(seconds) || seconds < 30 || seconds > 3600) return;
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) return;
     if (savedLotDurationRef.current === seconds) return;
     const phone = getLoggedInPhone();
     if (!phone) return;
@@ -2489,7 +2489,7 @@ export default function AuctionAdminPage() {
                     </span>
                     <input
                       type="number"
-                      min={30}
+                      min={1}
                       max={3600}
                       value={lotDurationInput}
                       onChange={(e) => setLotDurationInput(e.target.value)}

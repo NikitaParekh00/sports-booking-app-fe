@@ -36,7 +36,7 @@ export async function POST(request: NextRequest) {
                 lot_ends_at: null,
                 timed_lot_player_pool_id: null,
             };
-            if (Number.isFinite(seconds) && seconds >= 30) {
+            if (Number.isFinite(seconds) && seconds >= 1) {
                 updates.lot_duration_seconds = Math.round(seconds);
             }
             await supabase.from('auction_sessions').update(updates).eq('id', sessionId);

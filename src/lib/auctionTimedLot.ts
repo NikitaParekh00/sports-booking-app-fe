@@ -401,8 +401,8 @@ export async function applyLotDuration(
     sessionId: string,
     seconds: number
 ): Promise<{ ok: boolean; message?: string; lot_ends_at?: string | null }> {
-    if (!Number.isFinite(seconds) || seconds < 30 || seconds > 3600) {
-        return { ok: false, message: 'Lot duration must be 30–3600 seconds' };
+    if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) {
+        return { ok: false, message: 'Lot duration must be 1–3600 seconds' };
     }
     const rounded = Math.round(seconds);
     const { data: session, error: readErr } = await supabase
