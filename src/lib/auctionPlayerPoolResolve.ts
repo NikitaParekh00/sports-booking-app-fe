@@ -75,7 +75,7 @@ function poolRowsForSaleName(
 /** Sold players: player_pool_id + infer missing ids (duplicate names, case variants). */
 export function boughtPoolIdsFromSoldRows(
     sold: SoldPlayerRow[],
-    pool: Array<{ id: string; name: string; phone?: string | null; poolId?: string }>
+    pool: Array<{ id: string; name: string; phone?: string | null; poolId?: string; category?: string | null }>
 ): Set<string> {
     const poolWithIds = pool.map((p) => ({
         ...p,
@@ -183,10 +183,37 @@ export function rosterCategoryMatches(
     return categoryMatchesLimitName(resolved, limitCategory);
 }
 
+function saleCategoryKey(category: string | null | undefined): string {
+    const key = category?.trim().toLowerCase() ?? '';
+    if (!key || key === 'regular') return '';
+    return key;
+}
+
+/** Same letters, then the stored capitals, then the sale category. */
+function pickPoolRowForSale<T extends { poolId?: string; name: string; category?: string | null }>(
+    sale: { player_name: string; player_category?: string | null },
+    candidates: T[]
+): T | undefined {
+    if (candidates.length === 0) return undefined;
+    const saleName = sale.player_name.trim();
+    const exact = candidates.filter((p) => p.name.trim() === saleName);
+    let choices = exact.length > 0 ? exact : candidates;
+    const category = saleCategoryKey(sale.player_category);
+    if (category) {
+        const byCategory = choices.filter(
+            (p) => (p.category ?? '').trim().toLowerCase() === category
+        );
+        if (byCategory.length > 0) choices = byCategory;
+    }
+    return choices[0];
+}
+
 /** Assign pool ids to sold rows missing player_pool_id (unique name, or disambiguate duplicate names). */
-export function inferPoolIdForSales<T extends { player_name: string; player_pool_id?: string | null }>(
+export function inferPoolIdForSales<
+    T extends { player_name: string; player_pool_id?: string | null; player_category?: string | null }
+>(
     sales: T[],
-    originalPlayerPool: Array<{ poolId?: string; name: string }>
+    originalPlayerPool: Array<{ poolId?: string; name: string; category?: string | null }>
 ): Array<T & { player_pool_id?: string | null }> {
     const used = new Set<string>();
     for (const sale of sales) {
@@ -204,9 +231,10 @@ export function inferPoolIdForSales<T extends { player_name: string; player_pool
         );
         if (sameName.length === 0) return sale;
         const available = sameName.filter((p) => p.poolId && !used.has(p.poolId));
-        const pick =
-            available[0] ??
-            (sameName.length === 1 && sameName[0].poolId ? sameName[0] : undefined);
+        const pick = pickPoolRowForSale(
+            sale,
+            available.length > 0 ? available : sameName.length === 1 ? sameName : []
+        );
         if (!pick?.poolId) return sale;
         used.add(pick.poolId);
         return { ...sale, player_pool_id: pick.poolId };
@@ -238,13 +266,17 @@ export function rosterSlotCountByName(
 ): number {
     const want = limitCategory.trim().toLowerCase();
     return roster.filter((p) => {
+        const nameKey = p.name.trim().toLowerCase();
+        const nameMatches = originalPlayerPool.filter(
+            (pl) => pl.name.trim().toLowerCase() === nameKey
+        );
+        const exactName = nameMatches.find((pl) => pl.name.trim() === p.name.trim());
         const playerInPool =
             (p.poolId
                 ? originalPlayerPool.find((pl) => pl.poolId === p.poolId)
                 : undefined) ??
-            originalPlayerPool.find(
-                (pl) => pl.name.trim().toLowerCase() === p.name.trim().toLowerCase()
-            );
+            exactName ??
+            nameMatches[0];
         const cat = playerInPool?.category?.trim().toLowerCase();
         return cat === want;
     }).length;

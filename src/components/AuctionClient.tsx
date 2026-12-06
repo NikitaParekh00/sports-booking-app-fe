@@ -1929,8 +1929,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                 }>(
                                     supabase,
                                     sessionId,
-                                    'player_name, player_pool_id',
-                                    'player_name'
+                                    'player_name, player_category, player_pool_id',
+                                    'player_name, player_category'
                                 );
                                 
                                 if (playersData) {
@@ -1942,6 +1942,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                                 id: p.poolId ?? '',
                                                 name: p.name,
                                                 phone: p.phone,
+                                                category: p.category,
                                             }))
                                             .filter((row) => row.id)
                                     );
@@ -2150,8 +2151,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     }>(
                         supabase,
                         sessionId,
-                        'player_name, player_pool_id',
-                        'player_name'
+                        'player_name, player_category, player_pool_id',
+                        'player_name, player_category'
                     );
                     
                     if (playersData) {
@@ -2163,6 +2164,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                                     id: p.poolId ?? '',
                                     name: p.name,
                                     phone: p.phone,
+                                    category: p.category,
                                 }))
                                 .filter((row) => row.id)
                         );
@@ -2765,8 +2767,8 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
             }>(
                 supabase,
                 sessionId,
-                'player_name, player_pool_id',
-                'player_name'
+                'player_name, player_category, player_pool_id',
+                'player_name, player_category'
             );
             if (!data) return;
             const soldIds = boughtPoolIdsFromSoldRows(
@@ -2776,6 +2778,7 @@ export default function AuctionClient({ initialSessionId }: AuctionClientProps) 
                     name: p.name,
                     phone: p.phone,
                     poolId: p.poolId,
+                    category: p.category,
                 })).filter((row) => row.id)
             );
             setBoughtPoolIds(soldIds);
